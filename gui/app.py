@@ -644,7 +644,6 @@ class SettingsDialog(tk.Toplevel):
             ),
             "create_root_subfolder": tk.BooleanVar(value=settings.create_root_subfolder),
             "auto_check_updates": tk.BooleanVar(value=settings.auto_check_updates),
-            "update_check_interval_min": tk.StringVar(value=str(settings.update_check_interval_min)),
             "auto_update_shortcuts": tk.BooleanVar(value=settings.auto_update_shortcuts),
             "auto_resume_on_launch": tk.BooleanVar(value=settings.auto_resume_on_launch),
             "auto_resume_on_reconnect": tk.BooleanVar(value=settings.auto_resume_on_reconnect),
@@ -867,25 +866,15 @@ class SettingsDialog(tk.Toplevel):
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 6))
         ttk.Checkbutton(
             repo_box,
-            text="Auto-check repo for changes on launch and periodically",
+            text="Auto-check repo for changes on launch (background, no popup)",
             variable=self._vars["auto_check_updates"],
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
-        interval_row = ttk.Frame(repo_box, style="Card.TFrame")
-        interval_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(3, 4))
-        ttk.Label(interval_row, text="Check interval (minutes):").pack(side="left", padx=(0, 8))
-        ttk.Combobox(
-            interval_row,
-            textvariable=self._vars["update_check_interval_min"],
-            values=["5", "10", "15", "30", "60", "180", "360"],
-            width=7,
-            state="readonly",
-        ).pack(side="left")
         ttk.Label(
             repo_box,
             text="Compares files & folders directly with GitHub and shows + / ~ / - changes before confirming.\n"
                  "Keeps data/, downloads/, .venv/, .git/, shortcuts, and personal files untouched.",
             style="Muted.TLabel",
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         btns = ttk.Frame(outer, style="App.TFrame")
         btns.pack(fill="x")
@@ -1157,7 +1146,6 @@ class SettingsDialog(tk.Toplevel):
                 slide_export_format=base.slide_export_format,
                 drawing_export_format=base.drawing_export_format,
                 auto_check_updates=bool(self._vars["auto_check_updates"].get()),
-                update_check_interval_min=int(self._vars["update_check_interval_min"].get()),
                 auto_update_shortcuts=bool(self._vars["auto_update_shortcuts"].get()),
                 auto_resume_on_launch=bool(self._vars["auto_resume_on_launch"].get()),
                 auto_resume_on_reconnect=bool(self._vars["auto_resume_on_reconnect"].get()),
@@ -1220,8 +1208,6 @@ class GdriveDownloaderApp:
         self._app_version, self._bundled_repo = get_release_info()
         self._update_info_available: Optional[UpdateInfo] = None
         self._update_unread = False
-        self._launch_update_popup_pending = False
-        self._launch_update_popup_shown = False
         self._last_sc_fingerprint = None
         self._last_sc_check_mono = 0.0
         self._sc_monitor_busy = False
@@ -1251,7 +1237,6 @@ class GdriveDownloaderApp:
         self._net_retry_after_id: Optional[str] = None
         self._net_retry_gen = 0
         self._auto_resume_after_id: Optional[str] = None
-        self._upd_interval_after_id: Optional[str] = None
         self._upd_check_busy = False
         self._net_probe_fn = self._default_net_probe
 
@@ -1274,8 +1259,8 @@ class GdriveDownloaderApp:
         self._update_buttons()
         self._poll_events()
         self._poll_system_theme()
-        self._maybe_auto_check_updates()
-        self._schedule_periodic_update_check()
+        # Single background update check after UI is ready (no popup, no intervals).
+        self.root.after(3000, self._run_background_update_check)
         self.root.after(60, lambda: apply_windows_titlebar_theme(self.root, self.palette.is_dark))
         # Ultra-light post-launch + periodic/focus shortcut monitor (~0.08 ms stat tick, zero COM spam).
         self.root.after(450, lambda: self._check_shortcuts_tick(initial=True))
@@ -3001,23 +2986,8 @@ class GdriveDownloaderApp:
                 pass
             self._upd_interval_after_id = None
 
-    def _schedule_periodic_update_check(self) -> None:
-        self._cancel_periodic_update_check()
-        if self._closing or not self.settings.auto_check_updates:
-            return
-        interval_ms = max(5, int(self.settings.update_check_interval_min)) * 60_000
-        self._upd_interval_after_id = self.root.after(interval_ms, self._on_periodic_update_tick)
-
-    def _on_periodic_update_tick(self) -> None:
-        self._upd_interval_after_id = None
-        if self._closing or not self.settings.auto_check_updates:
-            return
-        if not self._upd_check_busy:
-            self._maybe_auto_check_updates(from_interval=True)
-        self._schedule_periodic_update_check()
-
-    def _maybe_auto_check_updates(self, *, from_interval: bool = False) -> None:
-        """Check at launch (shows popup once) and silently on intervals (lights up unread dot)."""
+    def _run_background_update_check(self) -> None:
+        """Single background update check after app is fully loaded. No popup, just sets unread dot."""
         if not self.settings.auto_check_updates or self._upd_check_busy:
             return
         repo = self._effective_repo()
@@ -3033,55 +3003,34 @@ class GdriveDownloaderApp:
                         repo,
                         current_version=self._app_version,
                         timeout_s=8,
-                        use_cache=not from_interval,
+                        use_cache=False,
                     )
                 else:
                     info = check_for_repo_updates(
                         repo,
                         timeout_s=8,
-                        use_cache=not from_interval,
+                        use_cache=False,
                     )
             except Exception:
                 info = None
             if not self._closing:
                 self.event_queue.put(
                     EngineEvent(
-                        type="launch_update_found",
-                        payload={"info": info, "from_interval": from_interval},
+                        type="background_update_found",
+                        payload={"info": info},
                     )
                 )
 
-        threading.Thread(target=_bg, daemon=True, name="AutoUpdateCheck").start()
+        threading.Thread(target=_bg, daemon=True, name="BackgroundUpdateCheck").start()
 
-    def _on_launch_update_found(self, info: Optional[UpdateInfo], *, from_interval: bool = False) -> None:
+    def _on_background_update_found(self, info: Optional[UpdateInfo]) -> None:
         self._upd_check_busy = False
         if self._closing or not self.root.winfo_exists() or info is None:
             return
         if info.has_update:
             self._set_update_unread(info)
-            if not from_interval and not self._launch_update_popup_shown:
-                self._launch_update_popup_pending = True
-                self._maybe_show_launch_update_popup()
-        elif from_interval:
+        else:
             self._clear_update_unread()
-
-    def _maybe_show_launch_update_popup(self) -> None:
-        if (
-            self._closing
-            or not self._launch_update_popup_pending
-            or self._launch_update_popup_shown
-            or self._update_info_available is None
-        ):
-            return
-        if not self.root.winfo_exists():
-            return
-        # Avoid stacking two popups (e.g. ShortcutPromptDialog on first launch).
-        if self._has_open_modal_child():
-            self.root.after(500, self._maybe_show_launch_update_popup)
-            return
-        self._launch_update_popup_pending = False
-        self._launch_update_popup_shown = True
-        UpdateDialog(self.root, self._update_info_available, self.palette, self._apply_staged_update)
 
     def _on_check_updates_click(self) -> None:
         repo = self._effective_repo()
@@ -3489,11 +3438,8 @@ class GdriveDownloaderApp:
             )
         elif etype == "shortcuts_created":
             self._on_shortcuts_created(p.get("created", []), p.get("errors", []))
-        elif etype == "launch_update_found":
-            self._on_launch_update_found(
-                p.get("info"),
-                from_interval=bool(p.get("from_interval", False)),
-            )
+        elif etype == "background_update_found":
+            self._on_background_update_found(p.get("info"))
         elif etype == "manual_update_result":
             err_msg = p.get("error")
             info = p.get("info")
@@ -3949,7 +3895,6 @@ class GdriveDownloaderApp:
         self._closing = True
         self._cancel_access_check()
         self._cancel_net_retry()
-        self._cancel_periodic_update_check()
         if self._auto_resume_after_id:
             try:
                 self.root.after_cancel(self._auto_resume_after_id)
