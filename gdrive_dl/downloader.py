@@ -204,13 +204,8 @@ class FileDownloader:
             )
 
     def _write_unsupported_shortcut(self, item: DownloadItem) -> None:
-        if not self.settings.save_url_shortcuts_for_unsupported:
-            self.store.update_item(
-                item.item_uid,
-                status=ItemStatus.UNSUPPORTED,
-                last_error="Google app item cannot be exported as a regular file",
-            )
-            return
+        # Google web apps (Forms, Sites, etc.) do not export as ordinary files.
+        # Always save a small Internet Shortcut so these shared items aren't lost.
         rel = item.local_rel_path
         if not rel.lower().endswith(".url"):
             rel = f"{rel}.url"

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 
 from gdrive_dl.models import (
     AppSettings,
@@ -13,6 +15,8 @@ from gdrive_dl.models import (
     ItemKind,
     ItemStatus,
     RootRecord,
+    load_settings,
+    save_settings,
 )
 from gdrive_dl.path_utils import get_part_path
 from gdrive_dl.state_store import (
@@ -148,8 +152,33 @@ class TestSmartTaskInspection(unittest.TestCase):
     def test_recent_tasks_normalization(self):
         s = AppSettings(recent_tasks={f"r{i}": f"D:\\Dir{i}" for i in range(50)}).normalized()
         self.assertEqual(len(s.recent_tasks), 40)
-        self.assertTrue(s.auto_resume_on_reconnect)
-        self.assertFalse(s.auto_resume_on_launch)
+
+    def test_legacy_preferences_are_ignored_and_removed_on_save(self):
+        removed_keys = (
+            "auto_resume_on_launch",
+            "auto_resume_on_reconnect",
+            "save_url_shortcuts_for_unsupported",
+            "shortcut_prompt_dismissed",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(
+                json.dumps({
+                    "theme_mode": "dark",
+                    "auto_resume_on_launch": True,
+                    "auto_resume_on_reconnect": False,
+                    "save_url_shortcuts_for_unsupported": False,
+                    "shortcut_prompt_dismissed": False,
+                }),
+                encoding="utf-8",
+            )
+
+            settings = load_settings(path)
+            self.assertEqual(settings.theme_mode, "dark")
+            self.assertFalse(any(hasattr(settings, key) for key in removed_keys))
+            save_settings(settings, path)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertTrue(all(key not in saved for key in removed_keys))
 
     def test_legacy_conflict_preferences_normalize_to_smart_resume(self):
         for policy in (ConflictPolicy.SKIP_EXISTING, ConflictPolicy.OVERWRITE):

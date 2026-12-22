@@ -146,86 +146,6 @@ def _load_window_icon(root: tk.Tk) -> Optional[tk.PhotoImage]:
     return None
 
 
-class ShortcutPromptDialog(tk.Toplevel):
-    """Lightweight monochrome prompt shown only when no system shortcuts exist yet."""
-
-    def __init__(self, parent: tk.Misc, palette: ThemePalette, on_done):
-        super().__init__(parent)
-        self.title("Add App Shortcuts?")
-        self.configure(bg=palette.bg_app)
-        self.resizable(False, False)
-        self.transient(parent)
-        self.grab_set()
-        self._on_done = on_done
-
-        menu_name = "Start Menu (App List)" if sys.platform == "win32" else "Application Menu / App List"
-        self.var_desktop = tk.BooleanVar(value=True)
-        self.var_menu = tk.BooleanVar(value=True)
-        self.var_local = tk.BooleanVar(value=True)
-        self.var_dismiss = tk.BooleanVar(value=False)
-
-        outer = ttk.Frame(self, style="App.TFrame", padding=16)
-        outer.pack(fill="both", expand=True)
-
-        border = tk.Frame(outer, bg=palette.border)
-        border.pack(fill="both", expand=True, pady=(0, 12))
-        card = ttk.Frame(border, style="Card.TFrame", padding=16)
-        card.pack(fill="both", expand=True, padx=1, pady=1)
-
-        ttk.Label(
-            card,
-            text="No shortcut found yet",
-            font=("Segoe UI", 12, "bold"),
-            foreground=palette.fg_primary,
-        ).pack(anchor="w")
-        ttk.Label(
-            card,
-            text="Create shortcuts with the app icon for easy launching.\n"
-                 "If you move this folder later, they update automatically.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(3, 10))
-
-        ttk.Checkbutton(card, text="Desktop shortcut", variable=self.var_desktop).pack(anchor="w", pady=2)
-        ttk.Checkbutton(card, text=menu_name, variable=self.var_menu).pack(anchor="w", pady=2)
-        ttk.Checkbutton(
-            card,
-            text="Icon shortcut inside this project folder",
-            variable=self.var_local,
-        ).pack(anchor="w", pady=2)
-
-        ttk.Checkbutton(
-            card,
-            text="Don't ask again",
-            variable=self.var_dismiss,
-        ).pack(anchor="w", pady=(10, 0))
-
-        btns = ttk.Frame(outer, style="App.TFrame")
-        btns.pack(fill="x")
-        ttk.Button(btns, text="Not Now", style="Secondary.TButton", command=self._skip).pack(side="right", padx=(8, 0))
-        ttk.Button(btns, text="Add Shortcuts", style="Accent.TButton", command=self._accept).pack(side="right")
-
-        self.bind("<Escape>", lambda _e: self._skip())
-        self.protocol("WM_DELETE_WINDOW", self._skip)
-        self.update_idletasks()
-        apply_windows_titlebar_theme(self, palette.is_dark)
-        px = parent.winfo_rootx() + max(0, (parent.winfo_width() - self.winfo_width()) // 2)
-        py = parent.winfo_rooty() + max(0, (parent.winfo_height() - self.winfo_height()) // 2)
-        self.geometry(f"+{max(20, px)}+{max(20, py)}")
-
-    def _skip(self) -> None:
-        dismiss = bool(self.var_dismiss.get())
-        self.destroy()
-        self._on_done(False, False, False, dismiss)
-
-    def _accept(self) -> None:
-        add_d = bool(self.var_desktop.get())
-        add_m = bool(self.var_menu.get())
-        add_l = bool(self.var_local.get())
-        dismiss = bool(self.var_dismiss.get())
-        self.destroy()
-        self._on_done(add_d, add_m, add_l, dismiss)
-
-
 def _diff_colors(palette: ThemePalette) -> dict[str, str]:
     """IDE-style high-contrast green/amber/red colors for + / ~ / - diff lines."""
     if palette.is_dark:
@@ -628,15 +548,9 @@ class SettingsDialog(tk.Toplevel):
         self._vars: dict[str, tk.Variable] = {
             "theme_mode": tk.StringVar(value=settings.theme_mode),
             "preserve_modified_time": tk.BooleanVar(value=settings.preserve_modified_time),
-            "save_url_shortcuts_for_unsupported": tk.BooleanVar(
-                value=settings.save_url_shortcuts_for_unsupported
-            ),
             "create_root_subfolder": tk.BooleanVar(value=settings.create_root_subfolder),
             "auto_check_updates": tk.BooleanVar(value=settings.auto_check_updates),
             "auto_update_shortcuts": tk.BooleanVar(value=settings.auto_update_shortcuts),
-            "auto_resume_on_launch": tk.BooleanVar(value=settings.auto_resume_on_launch),
-            "auto_resume_on_reconnect": tk.BooleanVar(value=settings.auto_resume_on_reconnect),
-            "ask_for_shortcuts": tk.BooleanVar(value=not settings.shortcut_prompt_dismissed),
         }
         self._last_app_dir = settings.last_app_dir
         self._recent_tasks = dict(settings.recent_tasks)
@@ -707,23 +621,8 @@ class SettingsDialog(tk.Toplevel):
         ).pack(anchor="w", pady=2)
         ttk.Checkbutton(
             dl_box,
-            text="Save clickable links for Google Forms / Sites",
-            variable=self._vars["save_url_shortcuts_for_unsupported"],
-        ).pack(anchor="w", pady=2)
-        ttk.Checkbutton(
-            dl_box,
             text="Keep original file modified dates",
             variable=self._vars["preserve_modified_time"],
-        ).pack(anchor="w", pady=2)
-        ttk.Checkbutton(
-            dl_box,
-            text="Auto-resume when internet reconnects after a drop",
-            variable=self._vars["auto_resume_on_reconnect"],
-        ).pack(anchor="w", pady=2)
-        ttk.Checkbutton(
-            dl_box,
-            text="Auto-resume interrupted downloads when the app opens",
-            variable=self._vars["auto_resume_on_launch"],
         ).pack(anchor="w", pady=2)
 
         # --- Tab 2: Shortcuts (dedicated!) ---
@@ -782,11 +681,6 @@ class SettingsDialog(tk.Toplevel):
             sc_opts,
             text="Auto-update existing shortcuts if this project folder is moved",
             variable=self._vars["auto_update_shortcuts"],
-        ).pack(anchor="w", pady=2)
-        ttk.Checkbutton(
-            sc_opts,
-            text="Prompt on launch if no system shortcuts exist",
-            variable=self._vars["ask_for_shortcuts"],
         ).pack(anchor="w", pady=2)
         ttk.Label(
             sc_opts,
@@ -1113,9 +1007,6 @@ class SettingsDialog(tk.Toplevel):
                 storage_health_check=base.storage_health_check,
                 verify_parallel_workers=base.verify_parallel_workers,
                 preserve_modified_time=bool(self._vars["preserve_modified_time"].get()),
-                save_url_shortcuts_for_unsupported=bool(
-                    self._vars["save_url_shortcuts_for_unsupported"].get()
-                ),
                 create_root_subfolder=bool(self._vars["create_root_subfolder"].get()),
                 # Workspace documents keep their automatic export formats; the UI does not expose them.
                 doc_export_format=base.doc_export_format,
@@ -1124,10 +1015,7 @@ class SettingsDialog(tk.Toplevel):
                 drawing_export_format=base.drawing_export_format,
                 auto_check_updates=bool(self._vars["auto_check_updates"].get()),
                 auto_update_shortcuts=bool(self._vars["auto_update_shortcuts"].get()),
-                auto_resume_on_launch=bool(self._vars["auto_resume_on_launch"].get()),
-                auto_resume_on_reconnect=bool(self._vars["auto_resume_on_reconnect"].get()),
                 recent_tasks=dict(self._recent_tasks),
-                shortcut_prompt_dismissed=not bool(self._vars["ask_for_shortcuts"].get()),
                 last_app_dir=self._last_app_dir,
             ).normalized()
         except ValueError as exc:
@@ -1188,7 +1076,6 @@ class GdriveDownloaderApp:
         self._last_sc_fingerprint = None
         self._last_sc_check_mono = 0.0
         self._sc_monitor_busy = False
-        self._sc_prompt_shown = False
         self._closing = False
         # Background public-access checker state (prevents private-link surprises).
         self._access_cache: dict[tuple[str, str], tuple[float, str, str]] = {}
@@ -1213,7 +1100,6 @@ class GdriveDownloaderApp:
         self._waiting_for_network = False
         self._net_retry_after_id: Optional[str] = None
         self._net_retry_gen = 0
-        self._auto_resume_after_id: Optional[str] = None
         self._upd_check_busy = False
         self._net_probe_fn = self._default_net_probe
 
@@ -1232,7 +1118,7 @@ class GdriveDownloaderApp:
 
         self._set_placeholder()
         self._update_url_badge()
-        self._check_existing_session(load_items=True, on_launch=True)
+        self._check_existing_session(load_items=True)
         self._update_buttons()
         self._poll_events()
         self._poll_system_theme()
@@ -2541,7 +2427,7 @@ class GdriveDownloaderApp:
             self._net_retry_after_id = None
 
     def _schedule_net_retry(self, delay_ms: int = 12000) -> None:
-        if self._closing or not self.settings.auto_resume_on_reconnect:
+        if self._closing:
             return
         self._waiting_for_network = True
         self._net_retry_gen += 1
@@ -2586,7 +2472,7 @@ class GdriveDownloaderApp:
         else:
             self._schedule_net_retry(delay_ms=12000)
 
-    def _check_existing_session(self, load_items: bool = False, on_launch: bool = False) -> None:
+    def _check_existing_session(self, load_items: bool = False) -> None:
         dest = self.dest_var.get().strip()
         self._update_free_disk_badge(dest)
         info = inspect_task_progress(dest)
@@ -2602,7 +2488,6 @@ class GdriveDownloaderApp:
                     store.close()
                 if roots:
                     self._record_recent_tasks(dest, [r.root_id for r in roots])
-                left = int(info["left"])
                 if load_items and items is not None:
                     self._apply_snapshot(items, summary)
                     if not self._get_url_text() and roots:
@@ -2611,23 +2496,6 @@ class GdriveDownloaderApp:
                         self._update_url_badge()
                         self._schedule_access_check(delay_ms=250)
                     self._append_log("INFO", f"Loaded previous session from: {dest}")
-                # Optional automatic resume on launch when interrupted work exists.
-                if (
-                    on_launch
-                    and self.settings.auto_resume_on_launch
-                    and left > 0
-                    and (info["has_interrupted"] or info["paused"] > 0)
-                    and not self.engine.is_running
-                ):
-                    self.toast.show("⚡ Auto-resuming interrupted download…")
-                    self._auto_resume_after_id = self.root.after(
-                        900,
-                        lambda: (
-                            self._start_run("resume")
-                            if (not self._closing and not self.engine.is_running and has_state_db(self.dest_var.get().strip()))
-                            else None
-                        ),
-                    )
             except Exception as exc:
                 self._append_log("WARN", f"Could not read saved session: {exc}")
         elif int(info.get("orphan_parts", 0) or 0) > 0:
@@ -2676,16 +2544,13 @@ class GdriveDownloaderApp:
         self._sc_monitor_busy = True
         cur_dir = str(get_current_project_root())
         auto_upd = bool(self.settings.auto_update_shortcuts)
-        dismissed = bool(self.settings.shortcut_prompt_dismissed)
 
         def _worker() -> None:
             repaired: list[str] = []
-            has_system = False
             new_fp = fp
             try:
-                has_system = fp[1][0] or fp[2][0]
-                has_any_incl_local = has_system or fp[3][0]
-                if has_any_incl_local and auto_upd:
+                has_existing = any(fp[index][0] for index in (1, 2, 3))
+                if has_existing and auto_upd:
                     repaired = sync_existing_shortcuts_if_moved()
                     new_fp = get_shortcut_fingerprint() if repaired else fp
             except Exception:
@@ -2694,28 +2559,14 @@ class GdriveDownloaderApp:
                 self.event_queue.put(
                     EngineEvent(
                         type="shortcut_check_done",
-                        payload={
-                            "has_any": has_system,
-                            "repaired": repaired,
-                            "cur_dir": cur_dir,
-                            "dismissed": dismissed,
-                            "new_fp": new_fp,
-                            "initial": initial,
-                        },
+                        payload={"repaired": repaired, "cur_dir": cur_dir, "new_fp": new_fp},
                     )
                 )
 
         threading.Thread(target=_worker, daemon=True, name="ShortcutMonitor").start()
 
     def _on_fast_shortcut_check_done(
-        self,
-        *,
-        has_any: bool,
-        repaired: list[str],
-        cur_dir: str,
-        dismissed: bool,
-        new_fp=None,
-        initial: bool = False,
+        self, *, repaired: list[str], cur_dir: str, new_fp=None
     ) -> None:
         self._sc_monitor_busy = False
         self._last_sc_fingerprint = new_fp
@@ -2731,72 +2582,6 @@ class GdriveDownloaderApp:
             joined = " & ".join(repaired)
             self._append_log("INFO", f"Updated {joined} shortcut(s) to moved folder: {cur_dir}")
             self.toast.show(f"✓ Updated {joined} shortcut(s) to new folder")
-        elif (
-            initial
-            and not has_any
-            and not dismissed
-            and not self._sc_prompt_shown
-            and not self.engine.is_running
-        ):
-            self._sc_prompt_shown = True
-            ShortcutPromptDialog(self.root, self.palette, self._on_shortcut_prompt_choice)
-
-    def _on_shortcut_prompt_choice(
-        self, add_desktop: bool, add_menu: bool, add_local: bool, dismiss: bool
-    ) -> None:
-        if dismiss and not self.settings.shortcut_prompt_dismissed:
-            self.settings.shortcut_prompt_dismissed = True
-            try:
-                save_settings(self.settings)
-            except Exception:
-                pass
-        if not (add_desktop or add_menu or add_local):
-            return
-
-        def _create() -> None:
-            created: list[str] = []
-            errors: list[str] = []
-            if add_desktop:
-                try:
-                    create_desktop_shortcut()
-                    created.append("Desktop")
-                except Exception as exc:
-                    errors.append(f"Desktop: {exc}")
-            if add_menu:
-                try:
-                    create_start_menu_shortcut()
-                    created.append("Start Menu" if sys.platform == "win32" else "App List")
-                except Exception as exc:
-                    errors.append(f"Menu: {exc}")
-            if add_local:
-                try:
-                    create_local_shortcut()
-                    created.append("Folder")
-                except Exception as exc:
-                    errors.append(f"Folder: {exc}")
-            if not self._closing:
-                self.event_queue.put(
-                    EngineEvent(
-                        type="shortcuts_created",
-                        payload={"created": created, "errors": errors},
-                    )
-                )
-
-        threading.Thread(target=_create, daemon=True).start()
-
-    def _on_shortcuts_created(self, created: list[str], errors: list[str]) -> None:
-        if not self.root.winfo_exists():
-            return
-        try:
-            self._last_sc_fingerprint = get_shortcut_fingerprint()
-        except Exception:
-            pass
-        if created:
-            joined = ", ".join(created)
-            self._append_log("OK", f"Created app shortcut(s) with icon: {joined}")
-            self.toast.show(f"✓ Shortcut(s) added: {joined}")
-        if errors:
-            messagebox.showwarning("Shortcut Warning", "\n".join(errors), parent=self.root)
 
     def _on_paste_urls(self) -> None:
         try:
@@ -3448,15 +3233,10 @@ class GdriveDownloaderApp:
             )
         elif etype == "shortcut_check_done":
             self._on_fast_shortcut_check_done(
-                has_any=bool(p.get("has_any", False)),
                 repaired=p.get("repaired", []),
                 cur_dir=str(p.get("cur_dir", "")),
-                dismissed=bool(p.get("dismissed", False)),
                 new_fp=p.get("new_fp"),
-                initial=bool(p.get("initial", False)),
             )
-        elif etype == "shortcuts_created":
-            self._on_shortcuts_created(p.get("created", []), p.get("errors", []))
         elif etype == "background_update_found":
             self._on_background_update_found(p.get("info"))
         elif etype == "manual_update_result":
@@ -3551,12 +3331,12 @@ class GdriveDownloaderApp:
                         pass
             self._check_existing_session(load_items=False)
             self._update_buttons()
-            if outcome == "paused_errors" and self.settings.auto_resume_on_reconnect and not self._closing:
+            if outcome == "paused_errors" and not self._closing:
                 self._schedule_net_retry(delay_ms=12000)
             access_issues = p.get("access_issues") or []
             if not self._closing:
                 if outcome in ("captcha", "disk_full", "paused_errors", "locked", "storage_error"):
-                    if outcome == "paused_errors" and self.settings.auto_resume_on_reconnect:
+                    if outcome == "paused_errors":
                         # Non-blocking retry mode — don't stall auto-resume behind a modal popup!
                         self.toast.show("Internet dropped — will auto-resume when back online", duration_ms=6000)
                     else:
@@ -3914,12 +3694,6 @@ class GdriveDownloaderApp:
         self._closing = True
         self._cancel_access_check()
         self._cancel_net_retry()
-        if self._auto_resume_after_id:
-            try:
-                self.root.after_cancel(self._auto_resume_after_id)
-            except tk.TclError:
-                pass
-            self._auto_resume_after_id = None
         self._access_check_gen += 1
         self._persist_settings()
         self.root.destroy()

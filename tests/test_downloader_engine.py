@@ -414,7 +414,6 @@ class TestDownloaderEngineE2E(unittest.TestCase):
             max_retries=2,
             min_free_disk_mb=0,
             chunk_size_kb=32,
-            save_url_shortcuts_for_unsupported=True,
         )
         ok = engine.start(mode="scan_and_download", dest_dir=self.dest, settings=settings, urls=urls)
         self.assertTrue(ok)
@@ -451,8 +450,11 @@ class TestDownloaderEngineE2E(unittest.TestCase):
             self.assertEqual(fh.read(), b"Recovered after 429!")
         # Google Doc exported with .docx extension!
         self.assertTrue(os.path.isfile(os.path.join(root_dir, "Project Plan.docx")))
-        # Unsupported Google Form saved as .url shortcut!
-        self.assertTrue(os.path.isfile(os.path.join(root_dir, "Survey Form.url")))
+        # Unsupported Google Form is preserved as a real clickable .url shortcut.
+        form_shortcut = os.path.join(root_dir, "Survey Form.url")
+        self.assertTrue(os.path.isfile(form_shortcut))
+        with open(form_shortcut, "r", encoding="utf-8") as fh:
+            self.assertIn("[InternetShortcut]", fh.read())
         # Duplicate Drive names both preserved cleanly!
         self.assertTrue(os.path.isfile(os.path.join(root_dir, "same.dat")))
         self.assertTrue(os.path.isfile(os.path.join(root_dir, "same (1DupFi).dat")))

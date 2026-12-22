@@ -252,7 +252,6 @@ class AppSettings:
     storage_health_check: bool = True
     verify_parallel_workers: int = 0
     preserve_modified_time: bool = True
-    save_url_shortcuts_for_unsupported: bool = True
     create_root_subfolder: bool = True
     doc_export_format: str = "docx"
     sheet_export_format: str = "xlsx"
@@ -261,10 +260,7 @@ class AppSettings:
     auto_check_updates: bool = True
     update_check_interval_min: int = 30
     auto_update_shortcuts: bool = True
-    auto_resume_on_launch: bool = False
-    auto_resume_on_reconnect: bool = True
     recent_tasks: dict[str, str] = field(default_factory=dict)
-    shortcut_prompt_dismissed: bool = False
     last_app_dir: str = ""
     theme_mode: str = "auto"  # "auto" | "light" | "dark"
     window_geometry: str = "980x710"
@@ -333,6 +329,8 @@ def load_settings(path: Optional[Path] = None) -> AppSettings:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return AppSettings()
+        # Ignore obsolete preferences from older versions; recovery and unsupported-link
+        # handling are now fixed safe behaviors rather than user-configurable options.
         known = {f for f in AppSettings.__dataclass_fields__}
         filtered = {k: v for k, v in raw.items() if k in known}
         return AppSettings(**filtered).normalized()
