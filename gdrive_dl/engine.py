@@ -176,7 +176,7 @@ class DownloadEngine:
     ):
         self.event_queue = event_queue
         self._client_factory = client_factory or (
-            lambda s: DriveClient(api_key=s.api_key, timeout_s=s.request_timeout_s)
+            lambda s: DriveClient(timeout_s=s.request_timeout_s)
         )
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()

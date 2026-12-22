@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -122,9 +121,9 @@ def _build_mock_server():
     state["folders"]["1EmptyFolder12345678"] = {"title": "Empty", "entries": []}
     state["folders"]["1ManyFolder123456789"] = {"title": "SixtyFiles", "entries": many_entries}
 
-    # Also API v3 paginated folder (2 pages)
-    state["folders"]["1ApiFolder1234567890"] = {
-        "title": "API Paginated",
+    # Small public folder reused by resume, lock, and mixed-access tests
+    state["folders"]["1PairFolder123456789"] = {
+        "title": "Sample Pair",
         "entries": [
             ("1SmallFile1234567890", "hello.txt", "file"),
             ("1LargeFile1234567890", "big:video?.bin", "file"),
@@ -162,58 +161,6 @@ def _build_mock_server():
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
             path = parsed.path
-
-            # API v3 list / metadata
-            if path.startswith("/drive/v3/files"):
-                if path == "/drive/v3/files":
-                    q = qs.get("q", [""])[0]
-                    m = re.search(r"'([^']+)' in parents", q)
-                    fid = m.group(1) if m else ""
-                    if fid not in state["folders"]:
-                        self.send_response(404)
-                        self.end_headers()
-                        return
-                    all_e = state["folders"][fid]["entries"]
-                    page_tok = qs.get("pageToken", [""])[0]
-                    if page_tok == "p2":
-                        slice_e = all_e[1:]
-                        next_tok = None
-                    else:
-                        slice_e = all_e[:1]
-                        next_tok = "p2" if len(all_e) > 1 else None
-                    files_json = []
-                    for eid, ename, ekind in slice_e:
-                        if ekind == "file":
-                            fdata = state["files"][eid]["data"]
-                            files_json.append(
-                                {
-                                    "id": eid,
-                                    "name": ename,
-                                    "mimeType": state["files"][eid]["mime"],
-                                    "size": str(len(fdata)),
-                                    "md5Checksum": hashlib.md5(fdata).hexdigest(),
-                                }
-                            )
-                    body = json.dumps({"files": files_json, **({"nextPageToken": next_tok} if next_tok else {})}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                else:
-                    fid = path.rsplit("/", 1)[-1]
-                    if fid in state["folders"]:
-                        body = json.dumps({"id": fid, "name": state["folders"][fid]["title"], "mimeType": "application/vnd.google-apps.folder"}).encode("utf-8")
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                        return
-                    self.send_response(404)
-                    self.end_headers()
-                    return
 
             # Embedded folder view
             if path == "/embeddedfolderview":
@@ -441,12 +388,10 @@ class TestDownloaderEngineE2E(unittest.TestCase):
 
         def factory(settings: AppSettings) -> DriveClient:
             return DriveClient(
-                api_key=settings.api_key,
                 timeout_s=15,
                 drive_base_url=self.base,
                 docs_base_url=self.base,
                 usercontent_base_url=self.base,
-                api_base_url=f"{self.base}/drive/v3",
             )
 
         return DownloadEngine(ev_q, client_factory=factory), ev_q
@@ -543,29 +488,28 @@ class TestDownloaderEngineE2E(unittest.TestCase):
             prev_reqs.get("1LargeFile1234567890"),
         )
 
-    def test_preexisting_partial_file_resumes_and_api_v3_paginates(self):
+    def test_preexisting_partial_file_resumes_via_public_listing(self):
         # Test manual .gdrive_part resume (simulating app kill mid-download).
         engine, _ = self._make_engine()
-        urls, _ = parse_urls_from_text("https://drive.google.com/drive/folders/1ApiFolder1234567890")
+        urls, _ = parse_urls_from_text("https://drive.google.com/drive/folders/1PairFolder123456789")
         settings = AppSettings(
-            api_key="mock-api-key",
             delay_between_files=0.0,
             max_retries=1,
             min_free_disk_mb=0,
             verify_md5=True,
         )
         # Pre-seed a half-downloaded .gdrive_part file for big:video?.bin
-        api_dir = os.path.join(self.dest, "API Paginated")
-        os.makedirs(api_dir)
+        pair_dir = os.path.join(self.dest, "Sample Pair")
+        os.makedirs(pair_dir)
         full_data = self.state["files"]["1LargeFile1234567890"]["data"]
-        part_file = get_part_path(os.path.join(api_dir, "big_video_.bin"))
+        part_file = get_part_path(os.path.join(pair_dir, "big_video_.bin"))
         with open(part_file, "wb") as fh:
             fh.write(full_data[:100000])
 
         engine.start(mode="scan_and_download", dest_dir=self.dest, settings=settings, urls=urls)
         engine.wait(timeout=20)
         self.assertEqual(self.state["range_headers_seen"].get("1LargeFile1234567890"), "bytes=100000-")
-        final_path = os.path.join(api_dir, "big_video_.bin")
+        final_path = os.path.join(pair_dir, "big_video_.bin")
         with open(final_path, "rb") as fh:
             self.assertEqual(fh.read(), full_data)
         self.assertFalse(os.path.exists(part_file))
@@ -629,7 +573,7 @@ class TestDownloaderEngineE2E(unittest.TestCase):
             with open(lock_path, "w", encoding="utf-8") as fh:
                 fh.write(str(sleeper.pid))
             engine, ev_q = self._make_engine()
-            urls, _ = parse_urls_from_text("https://drive.google.com/drive/folders/1ApiFolder1234567890")
+            urls, _ = parse_urls_from_text("https://drive.google.com/drive/folders/1PairFolder123456789")
             engine.start(
                 mode="scan_and_download",
                 dest_dir=self.dest,
@@ -660,7 +604,7 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dest, LOCK_FILENAME)))
 
     def test_mixed_public_locked_and_missing_urls_report_exact_issues(self):
-        public_url = "https://drive.google.com/drive/folders/1ApiFolder1234567890"
+        public_url = "https://drive.google.com/drive/folders/1PairFolder123456789"
         locked_folder_url = "https://drive.google.com/drive/folders/1PrivateFolder123456"
         locked_file_url = "https://drive.google.com/file/d/1PrivateFile12345678/view"
         missing_folder_url = "https://drive.google.com/drive/folders/1MissingFolder123456"
@@ -679,8 +623,8 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         self.assertEqual(finished.payload["outcome"], "completed")
 
         # Public folder downloaded cleanly despite locked/missing siblings.
-        self.assertTrue(os.path.isfile(os.path.join(self.dest, "API Paginated", "hello.txt")))
-        self.assertTrue(os.path.isfile(os.path.join(self.dest, "API Paginated", "big_video_.bin")))
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "Sample Pair", "hello.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "Sample Pair", "big_video_.bin")))
 
         issues = finished.payload.get("access_issues", [])
         by_url = {entry["url"]: entry["reason"] for entry in issues}

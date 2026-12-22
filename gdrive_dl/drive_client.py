@@ -452,21 +452,17 @@ class DriveClient:
     def __init__(
         self,
         *,
-        api_key: str = "",
         timeout_s: int = 30,
         session: Optional[requests.Session] = None,
         drive_base_url: str = "https://drive.google.com",
         docs_base_url: str = "https://docs.google.com",
         usercontent_base_url: str = "https://drive.usercontent.google.com",
-        api_base_url: str = "https://www.googleapis.com/drive/v3",
         enrich_with_ivd: bool = True,
     ):
-        self.api_key = (api_key or "").strip()
         self.timeout_s = max(10, int(timeout_s))
         self.drive_base_url = drive_base_url.rstrip("/")
         self.docs_base_url = docs_base_url.rstrip("/")
         self.usercontent_base_url = usercontent_base_url.rstrip("/")
-        self.api_base_url = api_base_url.rstrip("/")
         self.enrich_with_ivd = enrich_with_ivd
         self.session = session or requests.Session()
         self.session.headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
@@ -536,114 +532,6 @@ class DriveClient:
 
     # --- Folder listing strategies ---
 
-    def _list_folder_api_v3(
-        self, folder_id: str, resource_key: Optional[str] = None
-    ) -> FolderListing:
-        headers: dict[str, str] = {}
-        if resource_key:
-            headers["X-Goog-Drive-Resource-Keys"] = f"{folder_id}/{resource_key}"
-
-        # Fetch folder title first (best effort).
-        folder_title: Optional[str] = None
-        try:
-            meta_resp = self._get(
-                f"{self.api_base_url}/files/{folder_id}",
-                params={
-                    "key": self.api_key,
-                    "fields": "id,name,mimeType",
-                    "supportsAllDrives": "true",
-                },
-                headers=headers,
-            )
-            if meta_resp.status_code == 200:
-                meta = meta_resp.json()
-                folder_title = meta.get("name") or None
-        except Exception:
-            folder_title = None
-
-        entries: list[RemoteEntry] = []
-        page_token: Optional[str] = None
-        while True:
-            params = {
-                "key": self.api_key,
-                "q": f"'{folder_id}' in parents and trashed = false",
-                "pageSize": "1000",
-                "fields": (
-                    "nextPageToken,files(id,name,mimeType,size,md5Checksum,"
-                    "modifiedTime,resourceKey,shortcutDetails)"
-                ),
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
-            }
-            if page_token:
-                params["pageToken"] = page_token
-            resp = self._get(f"{self.api_base_url}/files", params=params, headers=headers)
-            if resp.status_code != 200:
-                msg = resp.text[:300]
-                if resp.status_code == 404:
-                    raise NotFoundError(f"API v3: Folder not found ({folder_id}).")
-                if resp.status_code == 429:
-                    raise RateLimitError(
-                        "API v3: Rate limited (429).",
-                        retry_after=parse_retry_after(resp.headers.get("Retry-After")),
-                    )
-                if resp.status_code in (401, 403):
-                    raise AccessDeniedError(f"API v3 error ({resp.status_code}): {msg}")
-                raise TransientNetworkError(f"API v3 error ({resp.status_code}): {msg}")
-
-            payload = resp.json()
-            for f in payload.get("files", []):
-                fid = f.get("id", "")
-                if not fid:
-                    continue
-                mime = f.get("mimeType", "")
-                kind = _kind_from_mime(mime)
-                size = _safe_int(f.get("size"))
-                target_id: Optional[str] = None
-                target_mime: Optional[str] = None
-                target_rk: Optional[str] = None
-                if kind == ItemKind.SHORTCUT:
-                    sd = f.get("shortcutDetails") or {}
-                    target_id = sd.get("targetId")
-                    target_mime = sd.get("targetMimeType")
-                    target_rk = sd.get("targetResourceKey")
-                    if target_mime:
-                        kind = _kind_from_mime(target_mime)
-                if kind in (
-                    ItemKind.FOLDER,
-                    ItemKind.GOOGLE_DOC,
-                    ItemKind.GOOGLE_SHEET,
-                    ItemKind.GOOGLE_SLIDE,
-                    ItemKind.GOOGLE_DRAWING,
-                    ItemKind.UNSUPPORTED,
-                ):
-                    size = None
-                entries.append(
-                    RemoteEntry(
-                        item_id=fid,
-                        name=f.get("name") or f"item_{fid[:8]}",
-                        kind=kind,
-                        mime_type=mime,
-                        resource_key=f.get("resourceKey"),
-                        size=size,
-                        md5_checksum=f.get("md5Checksum"),
-                        modified_time=f.get("modifiedTime"),
-                        target_id=target_id,
-                        target_mime_type=target_mime,
-                        target_resource_key=target_rk,
-                    )
-                )
-            page_token = payload.get("nextPageToken")
-            if not page_token:
-                break
-
-        return FolderListing(
-            folder_id=folder_id,
-            title=folder_title,
-            entries=entries,
-            source="api_v3",
-        )
-
     def _list_folder_embedded(
         self, folder_id: str, resource_key: Optional[str] = None
     ) -> tuple[FolderListing, bool]:
@@ -658,9 +546,10 @@ class DriveClient:
         warning: Optional[str] = None
         if len(entries) >= 490:
             warning = (
-                f"Folder has {len(entries)} items in embedded view (Google caps public "
-                "embedded views around 500 items). Add a free Drive API v3 key in Settings "
-                "for unlimited pagination."
+                f"Folder has {len(entries)} items in public view (Google caps a single "
+                "folder's unauthenticated embedded view around 500 direct items). Split "
+                "very large folders into subfolders or paste individual file links for any "
+                "remaining items."
             )
         listing = FolderListing(
             folder_id=folder_id,
@@ -703,9 +592,6 @@ class DriveClient:
         self, folder_id: str, resource_key: Optional[str] = None
     ) -> FolderListing:
         """List all direct children inside a publicly shared Drive folder."""
-        if self.api_key:
-            return self._list_folder_api_v3(folder_id, resource_key=resource_key)
-
         embedded_error: Optional[Exception] = None
         listing: Optional[FolderListing] = None
         recognized = False
@@ -822,60 +708,6 @@ class DriveClient:
         resource_key: Optional[str] = None,
     ) -> RemoteEntry:
         """Resolve an ambiguous /open?id= link or fetch metadata for a single Drive item."""
-        if self.api_key:
-            headers: dict[str, str] = {}
-            if resource_key:
-                headers["X-Goog-Drive-Resource-Keys"] = f"{item_id}/{resource_key}"
-            resp = self._get(
-                f"{self.api_base_url}/files/{item_id}",
-                params={
-                    "key": self.api_key,
-                    "fields": (
-                        "id,name,mimeType,size,md5Checksum,modifiedTime,"
-                        "resourceKey,shortcutDetails"
-                    ),
-                    "supportsAllDrives": "true",
-                },
-                headers=headers,
-            )
-            if resp.status_code == 200:
-                f = resp.json()
-                mime = f.get("mimeType", "")
-                kind = _kind_from_mime(mime)
-                size = _safe_int(f.get("size"))
-                target_id = None
-                target_mime = None
-                target_rk = None
-                if kind == ItemKind.SHORTCUT:
-                    sd = f.get("shortcutDetails") or {}
-                    target_id = sd.get("targetId")
-                    target_mime = sd.get("targetMimeType")
-                    target_rk = sd.get("targetResourceKey")
-                    if target_mime:
-                        kind = _kind_from_mime(target_mime)
-                if kind != ItemKind.FILE:
-                    size = None
-                return RemoteEntry(
-                    item_id=item_id,
-                    name=f.get("name") or f"item_{item_id[:8]}",
-                    kind=kind,
-                    mime_type=mime,
-                    resource_key=f.get("resourceKey") or resource_key,
-                    size=size,
-                    md5_checksum=f.get("md5Checksum"),
-                    modified_time=f.get("modifiedTime"),
-                    target_id=target_id,
-                    target_mime_type=target_mime,
-                    target_resource_key=target_rk,
-                )
-            if resp.status_code == 404:
-                raise NotFoundError(f"Item not found ({item_id}).")
-            if resp.status_code == 429:
-                raise RateLimitError(
-                    "Rate limited while probing item.",
-                    retry_after=parse_retry_after(resp.headers.get("Retry-After")),
-                )
-
         # Public web probe using /open?id=... redirect target or known view page.
         if hint_kind == ItemKind.AUTO:
             probe_url = f"{self.drive_base_url}/open"

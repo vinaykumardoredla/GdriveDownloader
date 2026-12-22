@@ -659,7 +659,6 @@ class SettingsDialog(tk.Toplevel):
             "sheet_export_format": tk.StringVar(value=settings.sheet_export_format),
             "slide_export_format": tk.StringVar(value=settings.slide_export_format),
             "drawing_export_format": tk.StringVar(value=settings.drawing_export_format),
-            "api_key": tk.StringVar(value=settings.api_key),
             "github_repo": tk.StringVar(value=settings.github_repo or get_release_info()[1]),
             "auto_check_updates": tk.BooleanVar(value=settings.auto_check_updates),
             "update_check_interval_min": tk.StringVar(value=str(settings.update_check_interval_min)),
@@ -671,7 +670,6 @@ class SettingsDialog(tk.Toplevel):
         self._last_app_dir = settings.last_app_dir
         self._recent_tasks = dict(settings.recent_tasks)
         self._on_check_updates = None
-        self._show_key = tk.BooleanVar(value=False)
         self._sc_busy = False
         self._upd_auto_scanned = False
         self._closed = False
@@ -989,24 +987,6 @@ class SettingsDialog(tk.Toplevel):
             wraplength=500,
         ).pack(anchor="w", pady=(3, 0))
 
-        api_box = ttk.LabelFrame(adv, text="Optional Google Drive API Key (for 500+ file folders)", padding=10)
-        api_box.grid(row=9, column=0, columnspan=4, sticky="ew")
-        api_box.columnconfigure(1, weight=1)
-        ttk.Label(api_box, text="API Key:").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        self._key_entry = ttk.Entry(api_box, textvariable=self._vars["api_key"], show="*", width=40)
-        self._key_entry.grid(row=0, column=1, sticky="ew")
-        ttk.Checkbutton(
-            api_box, text="Show", variable=self._show_key, command=self._toggle_key
-        ).grid(row=0, column=2, padx=(8, 0))
-        ttk.Label(
-            api_box,
-            text=(
-                "Not needed for normal shared folders (works up to ~500 files per folder).\n"
-                "Only add a free Google Cloud Drive API v3 key if a single folder has more than 500 files."
-            ),
-            style="Muted.TLabel",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
-
         btns = ttk.Frame(outer, style="App.TFrame")
         btns.pack(fill="x")
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=self.destroy).pack(side="right", padx=(8, 0))
@@ -1061,9 +1041,6 @@ class SettingsDialog(tk.Toplevel):
         apply_windows_titlebar_theme(self, self.palette.is_dark)
         if self._on_theme_preview:
             self._on_theme_preview(mode)
-
-    def _toggle_key(self) -> None:
-        self._key_entry.configure(show="" if self._show_key.get() else "*")
 
     def destroy(self) -> None:
         self._closed = True
@@ -1290,7 +1267,6 @@ class SettingsDialog(tk.Toplevel):
                 sheet_export_format=str(self._vars["sheet_export_format"].get()),
                 slide_export_format=str(self._vars["slide_export_format"].get()),
                 drawing_export_format=str(self._vars["drawing_export_format"].get()),
-                api_key=str(self._vars["api_key"].get()).strip(),
                 github_repo=normalize_repo_slug(str(self._vars["github_repo"].get())),
                 auto_check_updates=bool(self._vars["auto_check_updates"].get()),
                 update_check_interval_min=int(self._vars["update_check_interval_min"].get()),
@@ -1322,7 +1298,7 @@ class GdriveDownloaderApp:
         self.event_queue: "queue.Queue[EngineEvent]" = queue.Queue()
         self.engine = DownloadEngine(self.event_queue)
         self._client_factory = client_factory or (
-            lambda s: DriveClient(api_key=s.api_key, timeout_s=min(10, s.request_timeout_s))
+            lambda s: DriveClient(timeout_s=min(10, s.request_timeout_s))
         )
 
         self._items_by_uid: dict[str, DownloadItem] = {}

@@ -147,7 +147,7 @@ class FolderListing:
     folder_id: str
     title: Optional[str]
     entries: list[RemoteEntry]
-    source: str  # "api_v3", "embeddedfolderview", "drive_ivd"
+    source: str  # "embeddedfolderview", "drive_ivd"
     truncated_warning: Optional[str] = None
 
 
@@ -258,7 +258,6 @@ class AppSettings:
     sheet_export_format: str = "xlsx"
     slide_export_format: str = "pptx"
     drawing_export_format: str = "png"
-    api_key: str = ""
     github_repo: str = ""
     auto_check_updates: bool = True
     update_check_interval_min: int = 30
@@ -308,7 +307,6 @@ class AppSettings:
             opts = WORKSPACE_EXPORT_OPTIONS[kind]
             if getattr(self, attr) not in opts:
                 setattr(self, attr, opts[0])
-        self.api_key = (self.api_key or "").strip()
         self.github_repo = normalize_repo_slug(self.github_repo)
         self.last_app_dir = (self.last_app_dir or "").strip()
         if not isinstance(self.recent_tasks, dict):
