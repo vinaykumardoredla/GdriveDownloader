@@ -216,6 +216,30 @@ def ensure_parent_dir(file_path: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
 
+def get_default_downloads_dir() -> str:
+    """Return the user's real OS Downloads folder (handles relocated Windows folders)."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import uuid
+
+            folder_id = uuid.UUID("{374DE290-123F-4565-9164-39C4925E467B}").bytes_le
+            buf = wintypes.LPWSTR()
+            hr = ctypes.windll.shell32.SHGetKnownFolderPath(  # type: ignore[attr-defined]
+                folder_id, 0, None, ctypes.byref(buf)
+            )
+            try:
+                if hr == 0 and buf.value:
+                    return os.path.normpath(buf.value)
+            finally:
+                if buf:
+                    ctypes.windll.ole32.CoTaskMemFree(buf)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
 def get_free_disk_bytes(path: str | os.PathLike[str]) -> int:
     """Return free bytes on the volume hosting `path`, walking up if path doesn't exist yet."""
     probe = Path(strip_fs_prefix(os.path.abspath(os.fspath(path))))

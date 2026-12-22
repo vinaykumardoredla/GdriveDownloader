@@ -195,6 +195,12 @@ class DownloadItem:
             base = f"https://docs.google.com/drawings/d/{eid}/edit"
         elif self.kind == ItemKind.FOLDER:
             base = f"https://drive.google.com/drive/folders/{eid}"
+        elif self.mime_type == "application/vnd.google-apps.script":
+            base = f"https://script.google.com/d/{eid}/edit"
+        elif self.mime_type == "application/vnd.google-apps.form":
+            base = f"https://docs.google.com/forms/d/{eid}/viewform"
+        elif self.mime_type == "application/vnd.google-apps.map":
+            base = f"https://www.google.com/maps/d/viewer?mid={eid}"
         else:
             base = f"https://drive.google.com/file/d/{eid}/view"
         if self.resource_key:

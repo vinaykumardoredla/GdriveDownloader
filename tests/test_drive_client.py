@@ -130,6 +130,12 @@ class TestDriveClientParsers(unittest.TestCase):
         soup_form = BeautifulSoup('<div class="flip-entry"><img src="/icons/icon_1_form_list16.png" alt="Google Form"></div>', "html.parser")
         self.assertEqual(_kind_from_icon_hint(soup_form.find("div")), ItemKind.UNSUPPORTED)
 
+        soup_script = BeautifulSoup(
+            '<div class="flip-entry"><img src="https://drive-thirdparty.googleusercontent.com/128/type/application/vnd.google-apps.script" alt="Script"></div>',
+            "html.parser",
+        )
+        self.assertEqual(_kind_from_icon_hint(soup_script.find("div")), ItemKind.UNSUPPORTED)
+
         for mime in (
             "application/octet-stream",
             "application/x-7z-compressed",

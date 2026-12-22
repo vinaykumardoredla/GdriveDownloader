@@ -61,6 +61,11 @@ class TestUrlParser(unittest.TestCase):
         self.assertEqual(colab_p.kind, ItemKind.FILE)
         self.assertEqual(colab_p.item_id, "1ColabId1234567890abc")
 
+        script_p = parse_drive_url("https://script.google.com/d/1ScriptId1234567890abc/edit?usp=drive_web")
+        self.assertIsNotNone(script_p)
+        self.assertEqual(script_p.kind, ItemKind.UNSUPPORTED)
+        self.assertEqual(script_p.canonical_url, "https://script.google.com/d/1ScriptId1234567890abc/edit")
+
     def test_multi_url_dedup_and_comments(self):
         raw = """
         # My backup links

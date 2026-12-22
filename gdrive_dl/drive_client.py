@@ -302,12 +302,18 @@ def _extract_clean_title(html_text: str) -> Optional[str]:
     return None
 
 
+_ICON_GOOGLE_MIME_RE = re.compile(r"(application/vnd\.google-apps\.[a-z0-9_.-]+)")
+
+
 def _kind_from_icon_hint(entry_div) -> Optional[ItemKind]:
     img = entry_div.find("img")
     if not img:
         return None
     src = (img.get("src") or "").lower()
     alt = (img.get("alt") or "").lower()
+    m_mime = _ICON_GOOGLE_MIME_RE.search(src)
+    if m_mime:
+        return _kind_from_mime(m_mime.group(1))
     combined = f"{src} {alt}"
     if "folder" in combined:
         return ItemKind.FOLDER
@@ -375,16 +381,25 @@ def parse_embedded_folder_view(
         name = title_div.get_text() if title_div else ""
         name = name.strip() or f"item_{item_id[:8]}"
 
+        mime_hint = ""
+        img = div.find("img")
+        if img:
+            m_src = _ICON_GOOGLE_MIME_RE.search((img.get("src") or "").lower())
+            if m_src:
+                mime_hint = m_src.group(1)
         if kind == ItemKind.AUTO:
             hint = _kind_from_icon_hint(div)
             if hint is not None:
                 kind = hint
+        if not mime_hint and "script.google.com" in (href or "").lower():
+            mime_hint = "application/vnd.google-apps.script"
 
         entries.append(
             RemoteEntry(
                 item_id=item_id,
                 name=name,
                 kind=kind,
+                mime_type=mime_hint,
                 resource_key=resource_key,
             )
         )

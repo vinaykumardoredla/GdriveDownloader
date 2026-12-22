@@ -37,6 +37,7 @@ from gdrive_dl.models import (
 from gdrive_dl.path_utils import (
     format_bytes,
     format_duration,
+    get_default_downloads_dir,
     get_free_disk_bytes,
     safe_resolve_dest_path,
     strip_fs_prefix,
@@ -1397,7 +1398,7 @@ class GdriveDownloaderApp:
         if self.settings.last_dest_dir and os.path.isdir(self.settings.last_dest_dir):
             self.dest_var.set(self.settings.last_dest_dir)
         else:
-            self.dest_var.set(os.path.join(os.path.expanduser("~"), "Downloads", "GoogleDrive"))
+            self.dest_var.set(os.path.join(get_default_downloads_dir(), "GoogleDrive"))
 
         self._set_placeholder()
         self._update_url_badge()

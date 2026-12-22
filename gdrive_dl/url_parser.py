@@ -13,6 +13,8 @@ _VALID_HOSTS = {
     "docs.google.com",
     "drive.usercontent.google.com",
     "colab.research.google.com",
+    "script.google.com",
+    "jamboard.google.com",
 }
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{10,200}$")
@@ -21,6 +23,7 @@ _FOLDER_PATH_RE = re.compile(
 )
 _FILE_PATH_RE = re.compile(r"/file(?:/u/\d+)?/d/([A-Za-z0-9_-]{10,200})")
 _COLAB_PATH_RE = re.compile(r"/drive/([A-Za-z0-9_-]{10,200})")
+_APP_D_PATH_RE = re.compile(r"/d/([A-Za-z0-9_-]{10,200})")
 _DOCS_PATH_RE = re.compile(
     r"/(document|spreadsheets|presentation|drawings|forms|maps)(?:/u/\d+)?/d/(?:e/)?([A-Za-z0-9_-]{10,200})"
 )
@@ -129,6 +132,25 @@ def parse_drive_url(raw_url: str) -> Optional[ParsedUrl]:
                 kind=ItemKind.FILE,
                 resource_key=resource_key,
                 canonical_url=build_canonical_url(item_id, ItemKind.FILE, resource_key),
+            )
+        return None
+
+    # 2c. Web-only Google apps (Apps Script / Jamboard) -> save clickable .url shortcut.
+    if host in ("script.google.com", "jamboard.google.com"):
+        m = _APP_D_PATH_RE.search(path)
+        if m:
+            item_id = m.group(1)
+            canonical = (
+                f"https://script.google.com/d/{item_id}/edit"
+                if host == "script.google.com"
+                else f"https://jamboard.google.com/d/{item_id}/edit"
+            )
+            return ParsedUrl(
+                original_url=cleaned,
+                item_id=item_id,
+                kind=ItemKind.UNSUPPORTED,
+                resource_key=resource_key,
+                canonical_url=canonical,
             )
         return None
 
