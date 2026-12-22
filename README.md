@@ -1,6 +1,6 @@
 # Google Drive Bulk Downloader
 
-A clean, open-source Python desktop app for **Windows, macOS, and Linux** that downloads **publicly shared Google Drive folders and files** one by one — no bulk zip splitting, smart crash-safe pause/resume, SHA-256 verification, monochrome Black & White dynamic UI (`Auto` / `Light` / `Dark`), portable same-folder config, and built-in GitHub repo-sync and release updates.
+A clean, open-source Python desktop app for **Windows, macOS, and Linux** that downloads **publicly shared Google Drive folders and files** one by one — no bulk zip splitting, smart crash-safe pause/resume, SHA-256 verification, monochrome Black & White dynamic UI (`Auto` / `Light` / `Dark`), portable same-folder config, and built-in GitHub repo-sync updates.
 
 ## Screenshots
 
@@ -28,19 +28,6 @@ Requires **Python 3.10+** (with `tkinter`).
 >
 > **Note for macOS / Linux after cloning from GitHub:** Run `chmod +x Run_Linux.sh Run_macOS.command` once (or commit with `git update-index --chmod=+x`). On macOS, the first time you double-click `Run_macOS.command`, right-click → **Open**.
 
-## Optional Portable Multi-Platform Builds (GitHub Releases)
-
-There is no installer app — when a version tag (e.g. `v1.0.0`) is pushed to GitHub, `.github/workflows/release.yml` builds plain portable archives directly from source:
-
-| Platform | Archive |
-| --- | --- |
-| **Windows (64-bit)** | `GdriveDownloader-v*-Windows-x64-Portable.zip` |
-| **macOS (Apple Silicon M1–M4)** | `GdriveDownloader-v*-macOS-arm64-Portable.zip` |
-| **macOS (Intel)** | `GdriveDownloader-v*-macOS-x64-Portable.zip` |
-| **Linux (64-bit)** | `GdriveDownloader-v*-Linux-x64-Portable.tar.gz` |
-
-Portable builds include `portable.flag` (keeping settings in `./data/settings.json`) and `.app_manifest.json` so **Check for Updates** can safely add new files, overwrite changed files, and remove obsolete app files without touching `data/`, `downloads/`, or personal files.
-
 ## How to Use
 
 1. **Paste your Google Drive link(s)** — one per line for multiple folders/files, or click **Import .txt**. Links must be shared as **"Anyone with the link"**.
@@ -57,7 +44,7 @@ Portable builds include `portable.flag` (keeping settings in `./data/settings.js
 - **Private & missing link reminders**: Checks pasted links in the background (without false warnings when offline) and reminds you to set sharing to **"Anyone with the link"**. When multiple links are pasted, the exact locked or missing URLs are listed individually.
 - **Any file type & extensionless files**: Downloads all shared files verbatim (archives, videos, models, code, Colab notebooks, `.html`, dotfiles, and files with no extension at all) and saves clickable `.url` links for web-only Google apps (Forms/Sites/Maps).
 - **Smart Resume & interruption recovery**: Automatically detects power-cut/crash interruptions, saved progress per URL, remembered progress in other folders (`Switch & Resume`), and orphan `.gdrive_part` files — and auto-resumes when internet reconnects after a drop.
-- **Live GitHub repo-sync updater**: Checks [`vinaykumardoredla/GdriveDownloader`](https://github.com/vinaykumardoredla/GdriveDownloader) on launch and periodically (configurable interval in **Settings → Updates**), shows IDE-style green/amber/red `+ / ~ / -` diffs on rescan, verifies Git blob SHA-1 checksums, and asks for confirmation before syncing added, overwritten, and removed files (keeping `data/`, `downloads/`, `.venv/`, `.git/`, shortcuts, and personal files safe). Frozen portable builds check GitHub Releases automatically.
+- **Live GitHub repo-sync updater**: Checks [`vinaykumardoredla/GdriveDownloader`](https://github.com/vinaykumardoredla/GdriveDownloader) on launch and periodically (configurable interval in **Settings → Updates**), shows IDE-style green/amber/red `+ / ~ / -` diffs on rescan, verifies Git blob SHA-1 checksums, and asks for confirmation before syncing added, overwritten, and removed files (keeping `data/`, `downloads/`, `.venv/`, `.git/`, shortcuts, and personal files safe).
 - **>50-file folders**: Uses public `embeddedfolderview` (up to ~500 items per folder) with `_DRIVE_ivd` metadata enrichment/fallback. Optional free Google Drive API v3 key in **Settings → Advanced** supports unlimited pagination (500+ items/folder) and MD5 verification.
 - **Google Drive edge cases**: Virus-scan confirmation bypass (`drive.usercontent.google.com`), 24h download quota detection, private-link/404 detection, HTTP 429 exponential backoff, CAPTCHA pause (never bypassed), Google Docs/Sheets/Slides/Drawings export, shortcut cycle guard, and local duplicate-ID copy.
 - **Failsafe integrity & auto-repair**: Verifies storage health (free space, write/read roundtrip probe, FAT32 4 GB limit), computes single-pass MD5 + SHA-256 + 4 MiB block hashes while downloading, repairs corrupted partial blocks in place via HTTP `Range` (or trims and resumes cleanly), and adds **More ▾ → Verify & Repair Downloaded Files** to detect and re-download missing or silently corrupted files.
