@@ -94,7 +94,7 @@ STATUS_LABELS: dict[str, str] = {
     "access_denied": "⊘ Private link",
     "not_found": "○ Not found",
     "skipped": "— Skipped",
-    "unsupported": "↗ Link saved",
+    "unsupported": "↗ Not downloadable",
 }
 
 ATTENTION_STATUSES = {"failed", "quota_exceeded", "access_denied", "not_found"}
@@ -105,6 +105,8 @@ def _friendly_note(item: DownloadItem) -> str:
     err = (item.last_error or "").strip()
     st = item.status
     if st == ItemStatus.DONE:
+        if "Saved .url link shortcut" in err:
+            return "Clickable link saved"
         if item.integrity_status == "repaired":
             return "Auto-repaired & SHA-256 verified"
         if "Copied from local duplicate" in err:
@@ -121,7 +123,7 @@ def _friendly_note(item: DownloadItem) -> str:
     if st == ItemStatus.NOT_FOUND:
         return "This file was removed or the link changed"
     if st == ItemStatus.UNSUPPORTED:
-        return "Google Form/Site — saved a clickable link"
+        return "Google web app has no downloadable file"
     if st == ItemStatus.PAUSED:
         return "Progress saved — click Resume anytime"
     if st == ItemStatus.SKIPPED:
@@ -1194,6 +1196,13 @@ class GdriveDownloaderApp:
         self._sort_reverse = False
         self._status_filter = "all"  # "all" | "waiting" | "done" | "attention"
         self._phase = "idle"
+        self._active_run_mode = ""
+        self._preview_ready_key: Optional[tuple[str, tuple[str, ...]]] = None
+        self._preview_pending_key: Optional[tuple[str, tuple[str, ...]]] = None
+        self._scan_files_found = 0
+        self._scan_folders_scanned = 0
+        self._scan_root_index = 0
+        self._scan_root_total = 0
         self._has_placeholder = False
         self._details_visible = True
         self._compact_width = False
@@ -1278,7 +1287,8 @@ class GdriveDownloaderApp:
     def _configure_window(self) -> None:
         self.root.title(APP_DISPLAY_NAME)
         self.root.configure(bg=self.palette.bg_app)
-        self.root.minsize(600, 480)
+        # Keep enough vertical room for the progress area and the Files/Activity tabs.
+        self.root.minsize(600, 600)
         geom = self.settings.window_geometry or "980x710"
         try:
             self.root.geometry(geom)
@@ -1344,8 +1354,8 @@ class GdriveDownloaderApp:
         self.body.pack(fill="both", expand=True)
 
         # Card 1: Clear 2-step setup
-        setup_outer, setup_card = self._make_card(self.body, padding=13)
-        setup_outer.pack(fill="x", pady=(0, 10))
+        setup_outer, setup_card = self._make_card(self.body, padding=10)
+        setup_outer.pack(fill="x", pady=(0, 7))
         self._setup_card = setup_card
 
         s1_hdr = ttk.Frame(setup_card, style="Card.TFrame")
@@ -1365,7 +1375,7 @@ class GdriveDownloaderApp:
 
         self.url_text = scrolledtext.ScrolledText(
             setup_card,
-            height=3,
+            height=2,
             wrap="word",
             font=("Segoe UI", 9),
             relief="solid",
@@ -1422,12 +1432,6 @@ class GdriveDownloaderApp:
         )
         self.btn_open_folder.pack(side="left")
 
-        self.session_hint_var = tk.StringVar(value="")
-        self.session_hint_label = ttk.Label(
-            setup_card, textvariable=self.session_hint_var, style="SessionNone.TLabel"
-        )
-        self.session_hint_label.pack(anchor="w", pady=(5, 0))
-
         # Collapsible monochrome Smart Resume banner (detects interruptions, saved & per-URL progress).
         self._smart_banner_frame = tk.Frame(
             setup_card, bg=self.palette.border_strong, bd=0, highlightthickness=0
@@ -1465,7 +1469,7 @@ class GdriveDownloaderApp:
 
         # Primary Action Bar — crisp discoverable buttons
         action_row = ttk.Frame(self.body, style="App.TFrame")
-        action_row.pack(fill="x", pady=(0, 10))
+        action_row.pack(fill="x", pady=(0, 6))
 
         self.btn_primary = ttk.Button(
             action_row, text="Download Files", style="Accent.TButton", command=self._on_primary_click
@@ -1490,8 +1494,8 @@ class GdriveDownloaderApp:
         self.btn_toggle_details.pack(side="right")
 
         # Progress Card (always easy to read at a glance)
-        pg_outer, pg_card = self._make_card(self.body, padding=12)
-        pg_outer.pack(fill="x", pady=(0, 10))
+        pg_outer, pg_card = self._make_card(self.body, padding=9)
+        pg_outer.pack(fill="x", pady=(0, 7))
         self._pg_card = pg_card
 
         top_pg = ttk.Frame(pg_card, style="Card.TFrame")
@@ -1613,16 +1617,13 @@ class GdriveDownloaderApp:
         for label, cmd in (
             ("Open", self._ctx_open_file),
             ("Folder", self._ctx_show_in_folder),
-            ("Copy Link", self._ctx_copy_url),
             ("Retry", self._ctx_retry_item),
-            ("Skip", self._ctx_toggle_skip),
         ):
             b = ttk.Button(self._inspector, text=label, style="Small.TButton", command=cmd, state="disabled")
             b.pack(side="left", padx=(4, 0))
             self._ins_btns.append(b)
-        self._ins_skip_btn = self._ins_btns[-1]
 
-        # Right-click context menu (kept for power users)
+        # Less common actions stay available from the right-click context menu.
         self.ctx_menu = tk.Menu(self.root, tearoff=0)
         self._tk_menus.append(self.ctx_menu)
         self.ctx_menu.add_command(label="Open File", command=self._ctx_open_file)
@@ -1757,16 +1758,18 @@ class GdriveDownloaderApp:
     def _on_toggle_details(self) -> None:
         self._details_visible = not self._details_visible
         if self._details_visible:
-            self.notebook.pack(fill="both", expand=True)
+            if self.notebook.winfo_manager() != "pack":
+                self.notebook.pack(fill="both", expand=True)
             self.btn_toggle_details.configure(text="Hide Files")
-            if self.root.winfo_height() < 560:
-                self.root.geometry(f"{self.root.winfo_width()}x680")
         else:
             self.notebook.pack_forget()
             self.btn_toggle_details.configure(text="Show Files")
-            self.root.update_idletasks()
-            compact_h = max(360, self.body.winfo_reqheight() + 92)
-            self.root.geometry(f"{self.root.winfo_width()}x{compact_h}")
+        self.root.after_idle(self._adjust_responsive_layout)
+
+    def _ensure_files_visible(self) -> None:
+        if not self._details_visible:
+            self._on_toggle_details()
+        self.notebook.select(0)
 
     def _bind_events(self) -> None:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1823,7 +1826,7 @@ class GdriveDownloaderApp:
                 self.tree["displaycolumns"] = ("name", "size", "status", "note")
 
         # Adapt URL box height to shorter viewports.
-        desired_url_h = 2 if h < 620 else 3
+        desired_url_h = 2 if h < 760 else 3
         if int(self.url_text.cget("height")) != desired_url_h:
             self.url_text.configure(height=desired_url_h)
         if self._access_warn_label is not None and w > 240:
@@ -2308,9 +2311,11 @@ class GdriveDownloaderApp:
         if self._smart_banner_btn is not None:
             if btn_text and action is not None:
                 self._smart_banner_btn.configure(text=btn_text)
-                if not self._smart_banner_btn.winfo_ismapped():
+                if self._smart_banner_btn.winfo_manager() != "pack":
                     self._smart_banner_btn.pack(side="left")
-            elif self._smart_banner_btn.winfo_ismapped():
+            else:
+                # Use the geometry manager, not ismapped(): an unmapped parent can hide a
+                # still-packed button, which made Resume appear on already-complete tasks.
                 self._smart_banner_btn.pack_forget()
         if not self._smart_banner_visible:
             self._smart_banner_frame.pack(fill="x", pady=(6, 0))
@@ -2392,6 +2397,11 @@ class GdriveDownloaderApp:
         raw_urls = self._get_url_text()
         parsed, _ = parse_urls_from_text(raw_urls) if raw_urls else ([], [])
         pasted_ids = [p.item_id for p in parsed]
+        if parsed and has_state_db(dest) and self._has_current_preview():
+            self._smart_primary_mode = "download_preview"
+            self._current_smart_banner_key = f"preview:{dest}:{','.join(pasted_ids)}"
+            self._hide_smart_banner()
+            return
 
         info = self._last_task_info or inspect_task_progress(dest)
         by_root: dict[str, dict[str, object]] = info.get("by_root", {})  # type: ignore[assignment]
@@ -2450,10 +2460,7 @@ class GdriveDownloaderApp:
                             action=lambda: self._start_run("retry_failed"),
                         )
                     else:
-                        self._show_smart_banner(
-                            key,
-                            f"✓ Already downloaded in this folder: {rec['done']} of {rec['total']} saved{bp_txt}.",
-                        )
+                        self._hide_smart_banner()
                 else:
                     header = (
                         "⚡ Interrupted / saved progress found for your pasted links:"
@@ -2498,8 +2505,10 @@ class GdriveDownloaderApp:
                         self._show_smart_banner(
                             key, "\n".join(lines), btn_text="Retry Failed", action=lambda: self._start_run("retry_failed")
                         )
-                    else:
+                    elif unmatched:
                         self._show_smart_banner(key, "\n".join(lines))
+                    else:
+                        self._hide_smart_banner()
                 return
 
             # Not found in current folder -> check remembered recent folders!
@@ -2686,18 +2695,6 @@ class GdriveDownloaderApp:
                 if roots:
                     self._record_recent_tasks(dest, [r.root_id for r in roots])
                 left = int(info["left"])
-                issues = summary["failed"] + summary["quota_exceeded"] + summary["access_denied"]
-                if left > 0 or issues > 0:
-                    extra = f"  •  {issues} need attention" if issues else ""
-                    prefix = "⚡ Interrupted" if info["has_interrupted"] else "✓ Saved session"
-                    self.session_hint_var.set(
-                        f"{prefix}: {summary['done']} of {summary['total']} saved, {left} left{extra}"
-                    )
-                else:
-                    self.session_hint_var.set(
-                        f"✓ Complete: {summary['done']} of {summary['total']} files saved here"
-                    )
-                self.session_hint_label.configure(style="SessionOk.TLabel")
                 if load_items and items is not None:
                     self._apply_snapshot(items, summary)
                     if not self._get_url_text() and roots:
@@ -2724,22 +2721,12 @@ class GdriveDownloaderApp:
                         ),
                     )
             except Exception as exc:
-                self.session_hint_var.set(f"Could not read saved session: {exc}")
-                self.session_hint_label.configure(style="SessionNone.TLabel")
+                self._append_log("WARN", f"Could not read saved session: {exc}")
         elif int(info.get("orphan_parts", 0) or 0) > 0:
-            self.session_hint_var.set(
-                f"⚡ Found {info['orphan_parts']} unfinished temp download(s) — paste original link(s) to continue."
-            )
-            self.session_hint_label.configure(style="CardTitle.TLabel")
             if load_items:
                 self._apply_snapshot([], {})
-        else:
-            self.session_hint_var.set(
-                "Downloads save one by one so you can pause and resume anytime."
-            )
-            self.session_hint_label.configure(style="SessionNone.TLabel")
-            if load_items:
-                self._apply_snapshot([], {})
+        elif load_items:
+            self._apply_snapshot([], {})
         self._refresh_smart_detection()
         self._update_buttons()
 
@@ -3234,6 +3221,22 @@ class GdriveDownloaderApp:
 
     # --- Download controls ---
 
+    @staticmethod
+    def _preview_key_for(dest: str, urls: list) -> tuple[str, tuple[str, ...]]:
+        """Match a preview to the exact destination and ordered links that created it."""
+        dest_key = os.path.normcase(os.path.abspath(os.path.expanduser(dest)))
+        return dest_key, tuple(u.canonical_url for u in urls)
+
+    def _has_current_preview(self) -> bool:
+        if not self._preview_ready_key:
+            return False
+        dest = self.dest_var.get().strip()
+        raw_text = self._get_url_text()
+        if not dest or not raw_text:
+            return False
+        urls, invalid = parse_urls_from_text(raw_text)
+        return bool(urls) and not invalid and self._preview_key_for(dest, urls) == self._preview_ready_key
+
     def _on_primary_click(self) -> None:
         if self.engine.is_running:
             self._on_pause()
@@ -3241,6 +3244,9 @@ class GdriveDownloaderApp:
         self._cancel_net_retry()
         raw_text = self._get_url_text()
         dest = self.dest_var.get().strip()
+        if raw_text and has_state_db(dest) and self._has_current_preview():
+            self._start_run("download_preview")
+            return
         if self._smart_primary_mode == "resume" and has_state_db(dest):
             self._start_run("resume")
             return
@@ -3272,10 +3278,10 @@ class GdriveDownloaderApp:
             return
 
         urls = []
-        if mode in ("scan_only", "scan_and_download"):
+        if mode in ("scan_only", "scan_and_download", "download_preview"):
             raw_text = self._get_url_text()
             if not raw_text:
-                if mode == "scan_and_download" and has_state_db(dest):
+                if mode in ("scan_and_download", "download_preview") and has_state_db(dest):
                     mode = "resume"
                 else:
                     self.toast.show("⚠ Paste a Google Drive link in Step 1 first")
@@ -3307,13 +3313,23 @@ class GdriveDownloaderApp:
                 self.toast.show("Nothing saved in this folder to check yet")
                 return
 
+        if mode == "scan_only":
+            self._ensure_files_visible()
         self._cancel_net_retry()
         self._hide_smart_banner()
         self._persist_settings()
         if urls:
             self._record_recent_tasks(dest, [u.item_id for u in urls])
+        self._preview_pending_key = self._preview_key_for(dest, urls) if mode == "scan_only" else None
+        if mode == "scan_only":
+            self._preview_ready_key = None
         started = self.engine.start(mode=mode, dest_dir=dest, settings=self.settings, urls=urls)
         if started:
+            self._active_run_mode = mode
+            self._scan_files_found = 0
+            self._scan_folders_scanned = 0
+            self._scan_root_index = 0
+            self._scan_root_total = len(urls)
             self._phase = "starting"
             self.phase_var.set("Preparing…")
             self.overall_pb.configure(mode="indeterminate")
@@ -3321,6 +3337,8 @@ class GdriveDownloaderApp:
             self.file_pb.configure(value=0.0)
             self.speed_eta_var.set("")
             self._update_buttons()
+        else:
+            self._preview_pending_key = None
 
     def _on_pause(self) -> None:
         if self.engine.is_running:
@@ -3402,7 +3420,9 @@ class GdriveDownloaderApp:
             if not self.btn_preview.winfo_ismapped():
                 self.btn_preview.pack(side="left", after=self.btn_primary)
             self.btn_preview.configure(state="normal")
-            if self._smart_primary_mode == "resume" and has_db and left > 0:
+            if has_db and self._has_current_preview():
+                self.btn_primary.configure(text="Download Files", state="normal")
+            elif self._smart_primary_mode == "resume" and has_db and left > 0:
                 self.btn_primary.configure(text=f"Resume ({left} left)", state="normal")
             elif self._smart_primary_mode == "retry_failed" and has_db and attn > 0:
                 self.btn_primary.configure(text=f"Retry ({attn} failed)", state="normal")
@@ -3465,6 +3485,26 @@ class GdriveDownloaderApp:
                 "downloading": "Downloading files…",
             }
             self.phase_var.set(labels.get(phase, phase.title()))
+            if phase == "scanning":
+                self._scan_files_found = 0
+                self._scan_folders_scanned = 0
+                self._scan_root_index = 0
+                self._scan_root_total = int(p.get("root_total", 0) or 0)
+                self.summary_var.set("Counting files…")
+                self.current_file_var.set("Connecting to Google Drive…")
+                self.speed_eta_var.set("")
+                self.file_pb.configure(value=0.0)
+            elif phase in ("starting", "reconciling", "verifying", "downloading"):
+                stage_details = {
+                    "starting": "Preparing the download queue…",
+                    "reconciling": "Checking saved files and partial downloads…",
+                    "verifying": "Preparing integrity check…",
+                    "downloading": "Preparing the first file…",
+                }
+                self.current_file_var.set(stage_details[phase])
+                self.speed_eta_var.set("")
+                if phase in ("starting", "downloading"):
+                    self.file_pb.configure(value=0.0)
             if phase in ("scanning", "reconciling", "starting", "verifying"):
                 if str(self.overall_pb.cget("mode")) != "indeterminate":
                     self.overall_pb.configure(mode="indeterminate")
@@ -3483,23 +3523,40 @@ class GdriveDownloaderApp:
             self.overall_pb.configure(value=min(100.0, (checked / total_v) * 100.0))
             self.speed_eta_var.set(f"{p.get('healthy', 0)} OK  •  {bad} issue(s)")
         elif etype == "scan_progress":
-            sf = p.get("scanned_folders", 0)
-            df = p.get("discovered_files", 0)
-            folder = p.get("folder_name", "")
-            self.phase_var.set(f"Found {df} file(s) across {sf} folder(s)…")
-            self.current_file_var.set(f"Scanning: {folder}")
+            self._scan_files_found = int(p.get("files_found", p.get("discovered_files", 0)) or 0)
+            self._scan_folders_scanned = int(p.get("folders_scanned", p.get("scanned_folders", 0)) or 0)
+            self._scan_root_index = int(p.get("root_index", 0) or 0)
+            self._scan_root_total = int(p.get("root_total", self._scan_root_total) or 0)
+            if self._scan_root_total > 1 and self._scan_root_index > 0:
+                self.phase_var.set(f"Scanning link {self._scan_root_index} of {self._scan_root_total}…")
+            else:
+                self.phase_var.set("Scanning Google Drive…")
+            self.summary_var.set(f"{self._scan_files_found} file(s) found")
+            folder = str(p.get("current_path") or p.get("folder_name") or "")
+            self.current_file_var.set(f"Scanning: {folder}" if folder else "Scanning Drive contents…")
+            self.speed_eta_var.set(
+                f"{self._scan_folders_scanned} folder(s) checked"
+                if self._scan_folders_scanned
+                else "Reading folder contents…"
+            )
         elif etype == "item_started":
             self._stop_indeterminate_pb()
             idx = p.get("index", 1)
             total_q = p.get("total_queue", 1)
             name = os.path.basename(str(p.get("name", "")))
-            self.phase_var.set(f"Downloading {idx} of {total_q}…")
+            self.phase_var.set(f"Downloading {idx} of {total_q} queued…")
             self.current_file_var.set(name)
+            if str(self.file_pb.cget("mode")) == "indeterminate":
+                self.file_pb.stop()
+                self.file_pb.configure(mode="determinate")
             self.file_pb.configure(value=0.0)
             self.speed_eta_var.set("Starting…")
         elif etype == "file_progress":
             self._pending_progress = p
         elif etype == "snapshot":
+            # A snapshot is newer than any coalesced per-byte event before it; don't let
+            # that stale progress paint a completed row back to "Downloading…".
+            self._pending_progress = None
             self._apply_snapshot(p.get("items", []), p.get("summary", {}))
         elif etype == "access_check_done":
             self._on_access_check_done(
@@ -3534,9 +3591,20 @@ class GdriveDownloaderApp:
         elif etype == "net_check_result":
             self._on_net_check_result(bool(p.get("online", False)), int(p.get("gen", 0)))
         elif etype == "finished":
+            self._pending_progress = None
             self._stop_indeterminate_pb()
+            if str(self.file_pb.cget("mode")) == "indeterminate":
+                self.file_pb.stop()
+                self.file_pb.configure(mode="determinate")
             outcome = str(p.get("outcome", "completed"))
             message = str(p.get("message", ""))
+            active_mode = self._active_run_mode
+            if outcome == "scan_complete":
+                self._preview_ready_key = self._preview_pending_key
+            self._preview_pending_key = None
+            if active_mode == "download_preview" and outcome == "completed":
+                self._preview_ready_key = None
+            self._active_run_mode = ""
             self._phase = "idle"
             s = self._summary
             done = s.get("done", 0)
@@ -3581,10 +3649,19 @@ class GdriveDownloaderApp:
                 self.phase_var.set("Ready — paste a link to begin")
 
             self.speed_eta_var.set("")
-            if outcome == "completed" and issues == 0:
-                self.current_file_var.set("Click Open Folder above to view your files.")
-            elif message:
-                self.current_file_var.set(message)
+            if outcome == "scan_complete":
+                self.summary_var.set(f"{s.get('total', 0)} files ready to review")
+                self.overall_pb.configure(value=100.0)
+                self.file_pb.configure(value=0.0)
+                self.current_file_var.set("Preview ready — review the Files tab below.")
+            else:
+                self._set_progress_summary()
+                if outcome == "completed" and s.get("total", 0) > 0 and done == s.get("total", 0):
+                    self.overall_pb.configure(value=100.0)
+                    self.file_pb.configure(value=100.0)
+                    self.current_file_var.set("All files saved — click Open Folder to view them.")
+                elif message:
+                    self.current_file_var.set(message)
             if outcome in ("completed", "verify_complete", "paused_errors") and s.get("total", 0) > 0:
                 dest_now = self.dest_var.get().strip()
                 if dest_now and has_state_db(dest_now):
@@ -3637,12 +3714,17 @@ class GdriveDownloaderApp:
 
         self.current_file_var.set(name)
         if total_int and total_int > 0:
+            if str(self.file_pb.cget("mode")) == "indeterminate":
+                self.file_pb.stop()
+                self.file_pb.configure(mode="determinate")
             pct = min(100.0, (dl / total_int) * 100.0)
             self.file_pb.configure(value=pct)
             size_txt = f"{format_bytes(dl)} of {format_bytes(total_int)} ({pct:.0f}%)"
         else:
-            self.file_pb.configure(value=0.0)
-            size_txt = format_bytes(dl)
+            if str(self.file_pb.cget("mode")) != "indeterminate":
+                self.file_pb.configure(mode="indeterminate")
+                self.file_pb.start(12)
+            size_txt = f"{format_bytes(dl)} downloaded"
 
         parts = [size_txt]
         if speed > 0:
@@ -3657,15 +3739,23 @@ class GdriveDownloaderApp:
                 prev_b = it.bytes_downloaded
                 it.bytes_downloaded = dl
                 if total_int is not None:
+                    previous_total = it.expected_size
+                    if previous_total is None:
+                        self._summary["bytes_total_known"] = self._summary.get("bytes_total_known", 0) + total_int
+                        if it.kind != ItemKind.UNSUPPORTED:
+                            self._summary["unknown_size_count"] = max(
+                                0, self._summary.get("unknown_size_count", 0) - 1
+                            )
+                    elif previous_total != total_int:
+                        self._summary["bytes_total_known"] = max(
+                            0, self._summary.get("bytes_total_known", 0) + total_int - previous_total
+                        )
                     it.expected_size = total_int
-                total_known = self._summary.get("bytes_total_known", 0)
-                if total_known > 0:
-                    delta = dl - prev_b
-                    if delta > 0:
-                        self._summary["bytes_done"] = self._summary.get("bytes_done", 0) + delta
-                    self.overall_pb.configure(
-                        value=min(100.0, (self._summary.get("bytes_done", 0) / total_known) * 100.0)
-                    )
+                delta = dl - prev_b
+                if delta > 0:
+                    self._summary["bytes_done"] = self._summary.get("bytes_done", 0) + delta
+                self._set_progress_summary()
+                self.overall_pb.configure(value=self._overall_percent(self._summary))
                 vals = list(self.tree.item(uid, "values"))
                 if len(vals) >= 3:
                     vals[1] = format_bytes(total_int) if total_int is not None else format_bytes(dl)
@@ -3693,39 +3783,49 @@ class GdriveDownloaderApp:
             self._filter_pills[key].set_text(text)
         self.notebook.tab(0, text=f"  Files ({total})  " if total else "  Files  ")
 
+    @staticmethod
+    def _overall_percent(summary: dict[str, int]) -> float:
+        total = int(summary.get("total", 0) or 0)
+        done = int(summary.get("done", 0) or 0)
+        if total <= 0:
+            return 0.0
+        bytes_total = int(summary.get("bytes_total_known", 0) or 0)
+        unknown_count = int(summary.get("unknown_size_count", 0) or 0)
+        if bytes_total > 0 and unknown_count == 0:
+            percent = 100.0 * int(summary.get("bytes_done", 0) or 0) / bytes_total
+        else:
+            percent = 100.0 * done / total
+        # Don't declare success while the final file is still verifying/finalizing.
+        if done < total:
+            percent = min(percent, 99.0)
+        return max(0.0, min(100.0, percent))
+
+    def _set_progress_summary(self) -> None:
+        if self._phase == "scanning":
+            self.summary_var.set(f"{self._scan_files_found} file(s) found")
+            return
+        total = int(self._summary.get("total", 0) or 0)
+        if total <= 0:
+            self.summary_var.set("")
+            return
+        done = int(self._summary.get("done", 0) or 0)
+        waiting = sum(int(self._summary.get(k, 0) or 0) for k in WAITING_STATUSES)
+        issues = sum(int(self._summary.get(k, 0) or 0) for k in ATTENTION_STATUSES)
+        parts = [f"{done} of {total} saved", f"{self._overall_percent(self._summary):.0f}%"]
+        if waiting > 0:
+            parts.append(f"{waiting} left")
+        if issues > 0:
+            parts.append(f"{issues} need attention")
+        self.summary_var.set("  •  ".join(parts))
+
     def _apply_snapshot(self, items: list[DownloadItem], summary: dict[str, int]) -> None:
         self._items_list = items
         self._items_by_uid = {it.item_uid: it for it in items}
         self._summary = summary
 
-        total = summary.get("total", 0)
-        done = summary.get("done", 0)
-        skipped = summary.get("skipped", 0)
-        unsupported = summary.get("unsupported", 0)
-        waiting = sum(summary.get(k, 0) for k in WAITING_STATUSES)
-        issues = sum(summary.get(k, 0) for k in ATTENTION_STATUSES)
-
-        if total == 0:
-            self.summary_var.set("")
-            if str(self.overall_pb.cget("mode")) == "determinate":
-                self.overall_pb.configure(value=0.0)
-        else:
-            parts = [f"{done} of {total} saved"]
-            if waiting > 0:
-                parts.append(f"{waiting} left")
-            if issues > 0:
-                parts.append(f"{issues} need attention")
-            self.summary_var.set("  •  ".join(parts))
-            if str(self.overall_pb.cget("mode")) == "determinate":
-                bytes_total = summary.get("bytes_total_known", 0)
-                unknown_cnt = summary.get("unknown_size_count", 0)
-                if bytes_total > 0 and unknown_cnt == 0:
-                    self.overall_pb.configure(
-                        value=min(100.0, (summary.get("bytes_done", 0) / bytes_total) * 100.0)
-                    )
-                else:
-                    finished = done + skipped + unsupported
-                    self.overall_pb.configure(value=min(100.0, (finished / total) * 100.0))
+        self._set_progress_summary()
+        if str(self.overall_pb.cget("mode")) == "determinate":
+            self.overall_pb.configure(value=self._overall_percent(summary))
 
         self._update_filter_pills()
         self._refresh_tree()
@@ -3817,10 +3917,9 @@ class GdriveDownloaderApp:
         it = self._selected_item()
         running = self.engine.is_running
         if it is None:
-            self.inspector_var.set("Select any file to view full details or actions.")
+            self.inspector_var.set("Select a file for details; right-click for more actions.")
             for b in self._ins_btns:
                 b.configure(state="disabled")
-            self._ins_skip_btn.configure(text="Skip")
             return
 
         note = _friendly_note(it)
@@ -3830,10 +3929,7 @@ class GdriveDownloaderApp:
         self.inspector_var.set(summary)
         self._ins_btns[0].configure(state="normal" if it.status == ItemStatus.DONE else "disabled")
         self._ins_btns[1].configure(state="normal")
-        self._ins_btns[2].configure(state="normal")
-        self._ins_btns[3].configure(state="disabled" if running else "normal")
-        self._ins_btns[4].configure(state="disabled" if running else "normal")
-        self._ins_skip_btn.configure(text="Include" if it.status == ItemStatus.SKIPPED else "Skip")
+        self._ins_btns[2].configure(state="disabled" if running else "normal")
 
     # --- Item actions ---
 

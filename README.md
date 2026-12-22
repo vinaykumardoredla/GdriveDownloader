@@ -7,8 +7,8 @@ A clean, open-source Python desktop app for **Windows, macOS, and Linux** that d
 ### Active Download (Light Theme)
 ![Google Drive Bulk Downloader — Light theme active download](assets/screenshots/main_light.png)
 
-### Smart Resume & Interruption Detection (Dark Theme)
-![Google Drive Bulk Downloader — Dark theme smart resume banner](assets/screenshots/main_dark.png)
+### Preview Ready & Item Count (Dark Theme)
+![Google Drive Bulk Downloader — Dark theme preview ready with file count](assets/screenshots/main_dark.png)
 
 ### Private & Missing Link Reminder
 ![Private and missing link reminder banner](assets/screenshots/link_warning.png)
@@ -35,7 +35,9 @@ Requires **Python 3.10+** (with `tkinter`).
    - While running, the button turns into **Pause** (saves exact byte progress and `.gdrive_part` temp file so **Resume** continues right where it stopped).
    - **Cancel** stops, clears the queue, and removes unfinished `.gdrive_part` temp files — **already saved files are never deleted**.
    - Toggle **◑ Auto / ○ Light / ● Dark** in the header for the monochrome Black & White theme, or **Hide Files** for a compact view.
-   - Click **Preview First** to scan a folder before downloading. Everything else runs automatically: previous folders are detected when chosen, interrupted/damaged files are verified and repaired automatically on resume, failed files retry automatically on resume or reconnect, summary reports auto-save to `data/last_report.csv`, and updates/shortcuts are checked in the background (also configurable in **Settings**).
+   - Click **Preview First** to scan a folder before downloading. Preview indexes files in the selected destination without creating empty download folders; clicking **Download Files** reuses that exact preview, then writes only the real Drive folder/file structure. The hidden download-state database stays in the destination so safe resume and integrity checks continue to work; completed `.gdrive_part` transfer files are removed automatically.
+   - The hidden `.gdrive_dl_state.sqlite` file is recovery metadata, not a downloaded Drive file or preview folder. It remains in the destination across launches so Resume, disk reconciliation, and integrity history keep working. Incomplete `.gdrive_part` files remain only when a transfer is paused or needs retry.
+   - Everything else runs automatically: previous folders are detected when chosen, interrupted/damaged files are verified and repaired automatically on resume, failed files retry automatically on resume or reconnect, summary reports auto-save to `data/last_report.csv`, and updates/shortcuts are checked in the background (also configurable in **Settings**).
    - Open **Settings → Updates** to review live repo changes (`+` added / `~` changed / `-` removed) and confirm before syncing.
 
 ## Key Capabilities

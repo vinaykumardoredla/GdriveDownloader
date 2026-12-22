@@ -127,6 +127,7 @@ def _build_mock_server():
         "entries": [
             ("1SmallFile1234567890", "hello.txt", "file"),
             ("1LargeFile1234567890", "big:video?.bin", "file"),
+            ("1EmptyFolder12345678", "Empty", "folder"),
         ],
     }
 
@@ -465,7 +466,9 @@ class TestDownloaderEngineE2E(unittest.TestCase):
             items = {it.item_id: it for it in store.get_items()}
             self.assertEqual(items["1QuotaFile1234567890"].status, ItemStatus.QUOTA_EXCEEDED)
             self.assertEqual(items["1PrivateFile12345678"].status, ItemStatus.ACCESS_DENIED)
-            self.assertEqual(items["1FormFileId123456789"].status, ItemStatus.UNSUPPORTED)
+            self.assertEqual(items["1FormFileId123456789"].status, ItemStatus.DONE)
+            self.assertIn("Saved .url link shortcut", items["1FormFileId123456789"].last_error)
+            self.assertEqual(store.get_summary()["unsupported"], 0)
             self.assertEqual(items["1LargeFile1234567890"].status, ItemStatus.DONE)
             self.assertEqual(items["1DropFile12345678900"].status, ItemStatus.DONE)
         finally:
@@ -633,6 +636,30 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         self.assertEqual(by_url.get(locked_file_url), "locked")
         self.assertEqual(by_url.get(missing_folder_url), "not_found")
         self.assertEqual(len(issues), 3)
+
+    def test_preview_indexes_without_creating_download_folders_and_reuses_manifest(self):
+        engine, ev_q = self._make_engine()
+        urls, _ = parse_urls_from_text("https://drive.google.com/drive/folders/1PairFolder123456789")
+        settings = AppSettings(delay_between_files=0.0, min_free_disk_mb=0)
+
+        self.assertTrue(engine.start(mode="scan_only", dest_dir=self.dest, settings=settings, urls=urls))
+        engine.wait(timeout=15)
+        preview_events = self._drain_events(ev_q)
+        self.assertEqual([e for e in preview_events if e.type == "finished"][-1].payload["outcome"], "scan_complete")
+        self.assertFalse(os.path.exists(os.path.join(self.dest, "Sample Pair")))
+        scan_progress = [e.payload for e in preview_events if e.type == "scan_progress"]
+        self.assertTrue(scan_progress)
+        self.assertGreaterEqual(max(int(e.get("files_found", 0)) for e in scan_progress), 2)
+        self.assertTrue(all("root_index" in e and "root_total" in e for e in scan_progress))
+
+        # Downloading the exact preview should use its saved manifest and create only real output paths.
+        self.assertTrue(engine.start(mode="download_preview", dest_dir=self.dest, settings=settings, urls=urls))
+        engine.wait(timeout=15)
+        download_events = self._drain_events(ev_q)
+        self.assertEqual([e for e in download_events if e.type == "finished"][-1].payload["outcome"], "completed")
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "Sample Pair", "hello.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "Sample Pair", "big_video_.bin")))
+        self.assertTrue(os.path.isdir(os.path.join(self.dest, "Sample Pair", "Empty")))
 
     def test_single_locked_folder_reports_access_issue(self):
         locked_url = "https://drive.google.com/drive/folders/1PrivateFolder123456"

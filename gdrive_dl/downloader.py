@@ -190,14 +190,16 @@ class FileDownloader:
         with open(tmp_path, "w", encoding="utf-8", newline="") as fh:
             fh.write(content)
         _replace_with_retry(tmp_path, final_path)
+        shortcut_size = len(content.encode("utf-8"))
         self.store.update_item(
             item.item_uid,
             local_rel_path=rel,
-            status=ItemStatus.UNSUPPORTED,
-            bytes_downloaded=len(content.encode("utf-8")),
-            last_error="Saved .url link shortcut (unsupported Google app type)",
+            status=ItemStatus.DONE,
+            expected_size=shortcut_size,
+            bytes_downloaded=shortcut_size,
+            last_error="Saved .url link shortcut (Google web app link)",
         )
-        self._log("WARN", f"Saved link shortcut for unsupported item: {item.name}")
+        self._log("INFO", f"Saved clickable link shortcut: {item.name}")
 
     def _try_copy_existing_duplicate(self, item: DownloadItem, final_path: str) -> bool:
         """If the exact same Drive file ID was already verified locally, copy locally instead of re-downloading."""

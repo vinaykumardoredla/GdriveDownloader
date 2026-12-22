@@ -68,6 +68,9 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(is_protected_rel_path("downloads/video.mp4"))
         self.assertTrue(is_protected_rel_path("portable.flag"))
         self.assertTrue(is_protected_rel_path(".gdrive_dl_state.sqlite"))
+        self.assertTrue(is_protected_rel_path("../outside.txt"))
+        self.assertTrue(is_protected_rel_path(r"folder\\..\\outside.txt"))
+        self.assertTrue(is_protected_rel_path("C:/outside.txt"))
         self.assertFalse(is_protected_rel_path("_internal/requests/__init__.py"))
         digest = "a" * 64
         parsed = parse_sha256_sums(f"{digest}  GdriveDownloader-v1.1.0-Windows-x64-Portable.zip\n")
@@ -128,6 +131,130 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(manifest["version"], "1.1.0")
             self.assertIn("_internal/new_feature.dll", manifest["files"])
             self.assertNotIn("_internal/old_mod/removed.dll", manifest["files"])
+
+    def test_detached_updater_helper_has_safe_independent_lifecycle(self):
+        import subprocess
+        from unittest.mock import patch
+        import gdrive_dl.updater as updater
+
+        import shutil
+
+        if updater.sys.platform != "win32" and not shutil.which("sh"):
+            self.skipTest("No POSIX shell available for validating the detached helper")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "App 'quoted'"
+            staged = base / "staged"
+            target.mkdir()
+            staged.mkdir()
+            (target / "main.py").write_text("print('old')", encoding="utf-8")
+            (target / "obsolete.py").write_text("remove me", encoding="utf-8")
+            (target / MANIFEST_FILENAME).write_text(
+                json.dumps({"version": "1.0.0", "files": ["main.py", "obsolete.py"]}),
+                encoding="utf-8",
+            )
+            (staged / "main.py").write_text("print('new')", encoding="utf-8")
+            with patch.object(updater, "get_data_dir", return_value=base / "user data"), patch.object(
+                updater, "get_portable_root", return_value=target
+            ), patch.object(updater.subprocess, "Popen"):
+                updater.launch_detached_updater(staged, target, new_version="2.0.0")
+            suffix = "apply_update.ps1" if updater.sys.platform == "win32" else "apply_update.sh"
+            script = base / "user data" / ".update_tmp" / suffix
+            self.assertTrue(script.is_file())
+            body = script.read_text(encoding="utf-8")
+            if updater.sys.platform == "win32":
+                self.assertIn("WaitForExit(180000)", body)
+                self.assertIn("Resolve-TargetPath", body)
+                self.assertIn("App ''quoted''", body)
+                powershell = shutil.which("powershell") or shutil.which("pwsh")
+                if powershell:
+                    ps_path = "'" + str(script).replace("'", "''") + "'"
+                    command = (
+                        "$tokens=$null; $errors=$null; "
+                        f"[System.Management.Automation.Language.Parser]::ParseFile({ps_path},[ref]$tokens,[ref]$errors) | Out-Null; "
+                        "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+                    )
+                    check = subprocess.run(
+                        [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(check.returncode, 0, check.stderr)
+                # Also exercise POSIX script generation on Windows without spawning it.
+                with patch.object(updater.sys, "platform", "linux"), patch.object(
+                    updater, "get_data_dir", return_value=base / "user data"
+                ), patch.object(updater, "get_portable_root", return_value=target), patch.object(
+                    updater.subprocess, "Popen"
+                ):
+                    updater.launch_detached_updater(staged, target, new_version="2.0.0")
+                posix_body = (base / "user data" / ".update_tmp" / "apply_update.sh").read_text(encoding="utf-8")
+                self.assertIn("target_is_safe", posix_body)
+                self.assertIn("NEW_MANIFEST=", posix_body)
+            else:
+                check = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+                self.assertEqual(check.returncode, 0, check.stderr)
+                self.assertIn("target_is_safe", body)
+                self.assertIn("App", body)
+                # Exercise the complete POSIX apply in a disposable target: the generated
+                # helper must preserve each manifest path while checking it (no rel-variable clobber).
+                lines = body.replace(f"PID={updater.os.getpid()}", "PID=2147483647").splitlines()
+                manifest_copy_idx = next(
+                    i for i, line in enumerate(lines) if line.startswith('cp -f "$NEW_MANIFEST"')
+                )
+                lines[manifest_copy_idx + 1] = ":"  # Do not relaunch the fixture app.
+                script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                apply_result = subprocess.run(
+                    ["sh", str(script)], capture_output=True, text=True, timeout=15
+                )
+                self.assertEqual(apply_result.returncode, 0, apply_result.stderr)
+                self.assertEqual((target / "main.py").read_text(encoding="utf-8"), "print('new')")
+                self.assertFalse((target / "obsolete.py").exists())
+                manifest = json.loads((target / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+                self.assertEqual(manifest["files"], ["main.py"])
+
+    def test_sync_refuses_target_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app"
+            staged = root / "staged"
+            outside = root / "outside"
+            target.mkdir()
+            staged.mkdir()
+            outside.mkdir()
+            keep = outside / "keep.txt"
+            keep.write_text("untouched", encoding="utf-8")
+            try:
+                (target / "link").symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"Directory symlinks unavailable: {exc}")
+            (staged / "link").mkdir()
+            (staged / "link" / "keep.txt").write_text("overwrite", encoding="utf-8")
+
+            with self.assertRaises(UpdateError):
+                sync_folder_update(staged, target, new_version="new")
+            self.assertEqual(keep.read_text(encoding="utf-8"), "untouched")
+
+    def test_sync_ignores_path_traversal_in_old_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app"
+            staged = root / "staged"
+            target.mkdir()
+            staged.mkdir()
+            outside = root / "keep.txt"
+            outside.write_text("user data", encoding="utf-8")
+            (target / "legacy.py").write_text("obsolete", encoding="utf-8")
+            (target / MANIFEST_FILENAME).write_text(
+                json.dumps({"version": "old", "files": ["legacy.py", "../keep.txt", "C:/outside.txt"]}),
+                encoding="utf-8",
+            )
+            (staged / "main.py").write_text("updated", encoding="utf-8")
+
+            result = sync_folder_update(staged, target, new_version="new")
+            self.assertEqual(result["removed"], ["legacy.py"])
+            self.assertEqual(outside.read_text(encoding="utf-8"), "user data")
+            self.assertEqual((target / "main.py").read_text(encoding="utf-8"), "updated")
 
     def test_mock_github_release_check_download_and_sha_check(self):
         with tempfile.TemporaryDirectory() as tmp:

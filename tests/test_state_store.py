@@ -124,6 +124,38 @@ class TestStateStore(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_legacy_saved_url_shortcut_is_counted_as_completed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(tmp)
+            item = store.upsert_discovered_item(
+                DownloadItem(
+                    item_uid="root:parent:legacy-link",
+                    root_id="root",
+                    item_id="legacy-link",
+                    parent_id="parent",
+                    name="Project Site",
+                    kind=ItemKind.UNSUPPORTED,
+                    local_rel_path="Project Site.url",
+                    status=ItemStatus.UNSUPPORTED,
+                    last_error="Saved .url link shortcut (unsupported Google app type)",
+                )
+            )
+            shortcut_path = os.path.join(tmp, item.local_rel_path)
+            with open(shortcut_path, "wb") as fh:
+                fh.write(b"[InternetShortcut]\\r\\nURL=https://example.test/\\r\\n")
+            store.close()
+
+            store = StateStore(tmp)
+            try:
+                saved = store.get_item(item.item_uid)
+                self.assertEqual(saved.status, ItemStatus.DONE)
+                self.assertEqual(saved.expected_size, os.path.getsize(shortcut_path))
+                summary = store.get_summary()
+                self.assertEqual(summary["done"], 1)
+                self.assertEqual(summary["unsupported"], 0)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

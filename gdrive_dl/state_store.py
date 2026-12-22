@@ -67,6 +67,38 @@ class StateStore:
         )
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._normalize_saved_link_shortcuts()
+
+    def _normalize_saved_link_shortcuts(self) -> None:
+        """Count legacy, already-created .url shortcuts as completed saved files."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT item_uid, local_rel_path, status FROM items WHERE status IN (?, ?) AND last_error LIKE ?",
+                (ItemStatus.UNSUPPORTED.value, ItemStatus.DONE.value, "Saved .url link shortcut%"),
+            ).fetchall()
+            for row in rows:
+                item_uid = str(row["item_uid"])
+                old_status = str(row["status"] or "")
+                try:
+                    path = safe_resolve_dest_path(self.dest_dir, str(row["local_rel_path"] or ""))
+                    exists = os.path.isfile(path)
+                    size = os.path.getsize(path) if exists else 0
+                except (OSError, ValueError):
+                    exists = False
+                    size = 0
+                if exists:
+                    self._conn.execute(
+                        "UPDATE items SET status = ?, bytes_downloaded = ?, expected_size = ?, updated_at = ? "
+                        "WHERE item_uid = ? AND status = ?",
+                        (ItemStatus.DONE.value, size, size, time.time(), item_uid, old_status),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE items SET status = ?, bytes_downloaded = 0, expected_size = NULL, last_error = '', updated_at = ? "
+                        "WHERE item_uid = ? AND status = ?",
+                        (ItemStatus.PENDING.value, time.time(), item_uid, old_status),
+                    )
+            self._conn.commit()
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -277,6 +309,34 @@ class StateStore:
                 ),
             )
             self._conn.commit()
+
+    def get_folders(self, root_ids: Optional[list[str]] = None) -> list[FolderRecord]:
+        """Return scanned folder metadata, optionally limited to selected Drive roots."""
+        params: list[object] = []
+        where = ""
+        if root_ids:
+            placeholders = ",".join("?" for _ in root_ids)
+            where = f"WHERE root_id IN ({placeholders})"
+            params.extend(root_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM folders {where} ORDER BY root_id, local_rel_path", params
+            ).fetchall()
+        return [
+            FolderRecord(
+                folder_id=str(row["folder_id"]),
+                root_id=str(row["root_id"]),
+                parent_id=str(row["parent_id"]),
+                name=str(row["name"] or ""),
+                local_rel_path=str(row["local_rel_path"] or ""),
+                resource_key=row["resource_key"],
+                scanned=bool(row["scanned"]),
+                scan_error=str(row["scan_error"] or ""),
+                entry_count=int(row["entry_count"] or 0),
+                truncated_warning=str(row["truncated_warning"] or ""),
+            )
+            for row in rows
+        ]
 
     def get_child_name_map(self, root_id: str, parent_id: str) -> dict[str, str]:
         """Return mapping `{child_id: basename}` already assigned in a folder."""

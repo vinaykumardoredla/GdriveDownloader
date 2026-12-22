@@ -266,6 +266,7 @@ class DownloadEngine:
         outcome_message = ""
         access_issues: list[dict[str, str]] = []
         verify_summary: Optional[dict[str, int]] = None
+        root_ids_filter: Optional[list[str]] = None
         try:
             os.makedirs(to_fs_path(dest_dir), exist_ok=True)
             lock_path = _acquire_dest_lock(dest_dir)
@@ -288,7 +289,6 @@ class DownloadEngine:
             client = self._client_factory(settings)
             self._emit("state", phase="starting", dest_dir=dest_dir)
 
-            root_ids_filter: Optional[list[str]] = None
             access_issues: list[dict[str, str]] = []
 
             if mode in ("scan_only", "scan_and_download"):
@@ -298,9 +298,30 @@ class DownloadEngine:
                     outcome_message = "No URLs to scan."
                     return
                 root_ids_filter = [u.item_id for u in urls]
-                self._emit("state", phase="scanning")
-                access_issues = self._scan_urls(store, client, urls, settings)
-                self._emit_snapshot(store)
+                self._emit("state", phase="scanning", root_total=len(urls))
+                access_issues = self._scan_urls(
+                    store,
+                    client,
+                    urls,
+                    settings,
+                    create_local_dirs=(mode != "scan_only"),
+                )
+                self._emit_snapshot(store, root_ids=root_ids_filter)
+            elif mode == "download_preview":
+                # Reuse the exact manifest produced by Preview First instead of listing Drive again.
+                root_ids_filter = [u.item_id for u in urls]
+                if not root_ids_filter:
+                    raise ValueError("The preview no longer has a matching Drive link list.")
+                self._log("INFO", f"Using the saved preview for {len(root_ids_filter)} link(s).")
+                # Preview itself is metadata-only; materialize real (including empty) Drive folders
+                # only now that the user has chosen Download.
+                for folder in store.get_folders(root_ids=root_ids_filter):
+                    if folder.local_rel_path:
+                        os.makedirs(
+                            safe_resolve_dest_path(dest_dir, folder.local_rel_path),
+                            exist_ok=True,
+                        )
+                self._emit_snapshot(store, root_ids=root_ids_filter)
 
             if mode == "retry_failed":
                 reset_n = store.reset_statuses_for_retry()
@@ -314,7 +335,7 @@ class DownloadEngine:
             had_interruption = recovered > 0
             if (
                 not had_interruption
-                and mode in ("resume", "scan_and_download")
+                and mode in ("resume", "scan_and_download", "download_preview")
                 and settings.verify_integrity
                 and settings.auto_repair_corrupt
             ):
@@ -335,10 +356,10 @@ class DownloadEngine:
                 f"{reconcile_stats['requeued_missing']} missing, "
                 f"{reconcile_stats['requeued_mismatch']} size-mismatch.",
             )
-            self._emit_snapshot(store)
+            self._emit_snapshot(store, root_ids=root_ids_filter)
 
             if mode == "scan_only":
-                summary = store.get_summary()
+                summary = store.get_summary(root_ids=root_ids_filter)
                 outcome = "scan_complete"
                 outcome_message = f"Scan complete: {summary['total']} item(s) indexed."
                 self._log("OK", outcome_message)
@@ -399,7 +420,7 @@ class DownloadEngine:
                     f"{verify_summary['missing']} missing)...",
                 )
             elif (
-                mode in ("resume", "scan_and_download")
+                mode in ("resume", "scan_and_download", "download_preview")
                 and settings.verify_integrity
                 and settings.auto_repair_corrupt
                 and (
@@ -413,7 +434,7 @@ class DownloadEngine:
                 if store.get_items(statuses=[ItemStatus.DONE], root_ids=scope_ids):
                     self._emit("state", phase="verifying")
                     auto_vs = self._verify_downloaded_files(store, settings, root_ids=scope_ids)
-                    self._emit_snapshot(store)
+                    self._emit_snapshot(store, root_ids=scope_ids)
                     auto_broken = auto_vs["corrupt"] + auto_vs["missing"]
                     if auto_broken > 0:
                         self._log(
@@ -463,7 +484,8 @@ class DownloadEngine:
             if store is not None:
                 if not cancelled_and_clear:
                     try:
-                        self._emit_snapshot(store)
+                        snapshot_roots = root_ids_filter if mode in ("scan_only", "scan_and_download", "download_preview") else None
+                        self._emit_snapshot(store, root_ids=snapshot_roots)
                     except Exception:
                         pass
                 with self._lock:
@@ -495,9 +517,9 @@ class DownloadEngine:
                 verify_summary=verify_summary,
             )
 
-    def _emit_snapshot(self, store: StateStore) -> None:
-        items = store.get_items()
-        summary = store.get_summary()
+    def _emit_snapshot(self, store: StateStore, *, root_ids: Optional[list[str]] = None) -> None:
+        items = store.get_items(root_ids=root_ids)
+        summary = store.get_summary(root_ids=root_ids)
         self._emit("snapshot", items=items, summary=summary)
 
     def _scan_urls(
@@ -506,6 +528,8 @@ class DownloadEngine:
         client: DriveClient,
         urls: list[ParsedUrl],
         settings: AppSettings,
+        *,
+        create_local_dirs: bool,
     ) -> list[dict[str, str]]:
         # Track top-level names assigned in dest_dir to prevent folder/file collisions.
         access_issues: list[dict[str, str]] = []
@@ -519,14 +543,31 @@ class DownloadEngine:
 
         multiple_urls = len(urls) > 1
         total_urls = len(urls)
+        scan_root_ids: list[str] = []
+        folders_scanned = 0
+
+        def emit_scan_progress(index: int, current_path: str) -> None:
+            summary = store.get_summary(root_ids=scan_root_ids)
+            self._emit(
+                "scan_progress",
+                root_index=index,
+                root_total=total_urls,
+                files_found=int(summary.get("total", 0) or 0),
+                folders_scanned=folders_scanned,
+                current_path=current_path,
+            )
+
         for idx, parsed in enumerate(urls, start=1):
             if self.stop_event.is_set():
                 raise DownloadCancelledError()
             if self.pause_event.is_set():
                 raise DownloadPausedError()
 
-            self._log("INFO", f"[{idx}/{total_urls}] Scanning URL: {parsed.canonical_url}")
+            if parsed.item_id not in scan_root_ids:
+                scan_root_ids.append(parsed.item_id)
             existing_root = store.get_root(parsed.item_id)
+            emit_scan_progress(idx, existing_root.name if existing_root and existing_root.name else parsed.canonical_url)
+            self._log("INFO", f"[{idx}/{total_urls}] Scanning URL: {parsed.canonical_url}")
             root_kind = parsed.kind
             root_rk = parsed.resource_key or (existing_root.resource_key if existing_root else None)
 
@@ -554,13 +595,18 @@ class DownloadEngine:
                         root_rec.name = probed_entry.name
 
                 if root_kind == ItemKind.FOLDER:
-                    self._scan_folder_tree(
+                    folders_scanned += self._scan_folder_tree(
                         store=store,
                         client=client,
                         root_rec=root_rec,
                         settings=settings,
                         used_top_lower=used_top_lower,
                         multiple_urls=multiple_urls,
+                        create_local_dirs=create_local_dirs,
+                        scan_root_ids=scan_root_ids,
+                        root_index=idx,
+                        root_total=total_urls,
+                        folders_before=folders_scanned,
                     )
                 else:
                     # Single file or Workspace document URL.
@@ -585,14 +631,20 @@ class DownloadEngine:
 
                     if final_kind == ItemKind.FOLDER:
                         root_rec.kind = ItemKind.FOLDER
-                        self._scan_folder_tree(
+                        folders_scanned += self._scan_folder_tree(
                             store=store,
                             client=client,
                             root_rec=root_rec,
                             settings=settings,
                             used_top_lower=used_top_lower,
                             multiple_urls=multiple_urls,
+                            create_local_dirs=create_local_dirs,
+                            scan_root_ids=scan_root_ids,
+                            root_index=idx,
+                            root_total=total_urls,
+                            folders_before=folders_scanned,
                         )
+                        emit_scan_progress(idx, root_rec.name or parsed.canonical_url)
                         continue
 
                     existing_item = store.get_item(f"{parsed.item_id}:ROOT:{parsed.item_id}")
@@ -650,6 +702,7 @@ class DownloadEngine:
                         {"url": parsed.canonical_url, "reason": "not_found", "message": "Not found or removed"}
                     )
                 self._log("ERROR", f"Failed to scan {parsed.canonical_url}: {exc}")
+            emit_scan_progress(idx, root_rec.name or parsed.canonical_url)
         return access_issues
 
     def _scan_folder_tree(
@@ -661,12 +714,18 @@ class DownloadEngine:
         settings: AppSettings,
         used_top_lower: set[str],
         multiple_urls: bool,
-    ) -> None:
+        create_local_dirs: bool,
+        scan_root_ids: list[str],
+        root_index: int,
+        root_total: int,
+        folders_before: int,
+    ) -> int:
         """Iterative BFS scan of a Drive folder tree with cycle protection."""
         root_folder_id = root_rec.root_id
         # Fetch root folder listing first to obtain real folder name.
         root_listing = self._list_folder_with_retry(client, root_folder_id, root_rec.resource_key)
-        folder_name = root_listing.title or root_rec.name or f"GDrive_Folder_{root_folder_id[:6]}"
+        # Keep fallback names readable; Drive IDs belong in metadata, not user-visible folders.
+        folder_name = root_listing.title or root_rec.name or "Shared folder"
         root_rec.name = folder_name
 
         if settings.create_root_subfolder or multiple_urls:
@@ -678,7 +737,8 @@ class DownloadEngine:
                 max_len=120,
             )
             root_rel_dir = root_dir_name
-            os.makedirs(safe_resolve_dest_path(store.dest_dir, root_rel_dir), exist_ok=True)
+            if create_local_dirs:
+                os.makedirs(safe_resolve_dest_path(store.dest_dir, root_rel_dir), exist_ok=True)
         else:
             root_rel_dir = ""
 
@@ -729,7 +789,7 @@ class DownloadEngine:
                 self._log("WARN", f"[{f_rel or fname}] {listing.truncated_warning}")
 
             # Ensure even empty folders are created locally.
-            if f_rel:
+            if f_rel and create_local_dirs:
                 os.makedirs(safe_resolve_dest_path(store.dest_dir, f_rel), exist_ok=True)
 
             store.upsert_folder(
@@ -847,15 +907,21 @@ class DownloadEngine:
                     store.upsert_discovered_item(item)
                     discovered_files += 1
 
+            summary = store.get_summary(root_ids=scan_root_ids)
             self._emit(
                 "scan_progress",
+                root_index=root_index,
+                root_total=root_total,
+                files_found=int(summary.get("total", 0) or 0),
+                folders_scanned=folders_before + scanned_folders,
+                current_path=f_rel or folder_name,
                 folder_name=f_rel or folder_name,
                 scanned_folders=scanned_folders,
                 discovered_files=discovered_files,
                 queued_folders=len(bfs),
             )
             if scanned_folders % 5 == 0:
-                self._emit_snapshot(store)
+                self._emit_snapshot(store, root_ids=scan_root_ids)
 
         root_rec.status = "scanned"
         root_rec.error = ""
@@ -865,6 +931,7 @@ class DownloadEngine:
             "OK",
             f"Finished scanning '{folder_name}': {scanned_folders} folder(s), {discovered_files} file(s).",
         )
+        return scanned_folders
 
     def _list_folder_with_retry(
         self,
@@ -1100,7 +1167,7 @@ class DownloadEngine:
                 name=item.local_rel_path or item.name,
             )
             status = downloader.download_item(item)
-            self._emit_snapshot(store)
+            self._emit_snapshot(store, root_ids=root_ids)
 
             if status == ItemStatus.DONE:
                 consecutive_net_failures = 0

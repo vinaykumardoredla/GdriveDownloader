@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -150,6 +151,53 @@ def _strip_leading_rel(path: str) -> str:
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")
+
+
+def _safe_rel_path(path: str, *, context: str = "update") -> str:
+    """Validate an archive/manifest path as a plain relative path beneath its root."""
+    raw = (path or "").replace("\\", "/")
+    norm = _strip_leading_rel(raw)
+    parts = norm.split("/") if norm else []
+    if (
+        not norm
+        or "\x00" in norm
+        or "\n" in norm
+        or "\r" in norm
+        or raw.startswith(("/", "\\"))
+        or any(":" in part for part in parts)
+        or any(part in ("", ".", "..") for part in parts)
+    ):
+        raise UpdateError(f"Unsafe {context} path rejected: {path!r}")
+    return norm
+
+
+def _resolve_under(base: Path, rel_path: str) -> Path:
+    """Resolve a validated relative path and reject symlink/reparse/path escapes."""
+    rel = _safe_rel_path(rel_path)
+    base_abs = Path(base).resolve()
+    candidate = base_abs / Path(*rel.split("/"))
+    current = base_abs
+    for segment in rel.split("/"):
+        current = current / segment
+        try:
+            mode = current.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise UpdateError(f"Could not safely inspect update path: {rel}") from exc
+        if stat.S_ISLNK(mode.st_mode) or (
+            int(getattr(mode, "st_file_attributes", 0))
+            & int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+        ):
+            raise UpdateError(f"Update path crosses a symlink/reparse point: {rel}")
+    target = candidate.resolve(strict=False)
+    try:
+        common = os.path.commonpath([str(base_abs), str(target)])
+    except ValueError as exc:
+        raise UpdateError(f"Update path escapes its root: {rel}") from exc
+    if os.path.normcase(common) != os.path.normcase(str(base_abs)):
+        raise UpdateError(f"Update path escapes its root: {rel}")
+    return target
 
 
 def _format_repo_diff_notes(
@@ -780,10 +828,9 @@ def safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
         with zipfile.ZipFile(archive_path, "r") as zf:
             for member in zf.infolist():
                 name = member.filename
-                if name.startswith("/") or name.startswith("\\") or ":" in name.split("/")[0]:
-                    raise UpdateError(f"Unsafe zip path detected: {name}")
-                target = dest_dir / name
-                _ensure_within(dest_dir, target, name)
+                clean_name = name.rstrip("/\\") if member.is_dir() else name
+                rel = _safe_rel_path(clean_name, context="zip archive")
+                target = _resolve_under(dest_dir, rel)
                 if member.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
@@ -802,10 +849,9 @@ def safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
             for member in tf.getmembers():
                 if member.issym() or member.islnk() or member.isdev():
                     raise UpdateError(f"Unsafe tar entry type rejected: {member.name}")
-                if member.name.startswith("/") or member.name.startswith("\\"):
-                    raise UpdateError(f"Unsafe tar path detected: {member.name}")
-                target = dest_dir / member.name
-                _ensure_within(dest_dir, target, member.name)
+                clean_name = member.name.rstrip("/\\") if member.isdir() else member.name
+                rel = _safe_rel_path(clean_name, context="tar archive")
+                target = _resolve_under(dest_dir, rel)
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                 elif member.isfile():
@@ -835,9 +881,10 @@ def unwrap_single_root_dir(extracted_dir: Path) -> Path:
 
 
 def is_protected_rel_path(rel_path: str) -> bool:
-    """Return True if a relative path holds user data and must NEVER be modified/deleted."""
-    norm = _strip_leading_rel(rel_path)
-    if not norm:
+    """Return True for user data paths and any path that is unsafe to sync."""
+    try:
+        norm = _safe_rel_path(rel_path, context="manifest")
+    except UpdateError:
         return True
     first = norm.split("/", 1)[0].lower()
     if first in PROTECTED_TOP_DIRS:
@@ -876,16 +923,29 @@ def write_folder_manifest(
     tracked_files: Optional[list[str]] = None,
 ) -> Path:
     if tracked_files is not None:
-        manifest: dict[str, object] = {
-            "version": version,
-            "files": sorted(f for f in tracked_files if f != MANIFEST_FILENAME and not is_protected_rel_path(f)),
-        }
+        safe_files: set[str] = set()
+        for name in tracked_files:
+            try:
+                rel = _safe_rel_path(str(name), context="manifest")
+            except UpdateError:
+                continue
+            if rel != MANIFEST_FILENAME and not is_protected_rel_path(rel):
+                safe_files.add(rel)
+        manifest: dict[str, object] = {"version": version, "files": sorted(safe_files)}
         if commit_sha:
             manifest["commit_sha"] = commit_sha
     else:
         manifest = generate_folder_manifest(folder, version, commit_sha=commit_sha)
     out = folder / MANIFEST_FILENAME
-    out.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    tmp = out.with_name(f".{out.name}.tmp")
+    try:
+        tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        os.replace(tmp, out)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return out
 
 
@@ -911,41 +971,51 @@ def sync_folder_update(
 
     # Read previously shipped app file list (if available) so we only remove obsolete app files,
     # NEVER arbitrary user files sitting in the portable folder!
-    old_manifest_path = target_dir / MANIFEST_FILENAME
+    old_manifest_path = _resolve_under(target_dir, MANIFEST_FILENAME)
     old_files: set[str] = set()
     if old_manifest_path.exists():
         try:
             data = json.loads(old_manifest_path.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict) and isinstance(data.get("files"), list):
-                old_files = {
-                    _strip_leading_rel(str(f))
-                    for f in data["files"]
-                    if not is_protected_rel_path(str(f))
-                }
+                for entry in data["files"]:
+                    try:
+                        rel = _safe_rel_path(str(entry), context="manifest")
+                    except UpdateError:
+                        continue
+                    if not is_protected_rel_path(rel):
+                        old_files.add(rel)
         except (OSError, json.JSONDecodeError):
             old_files = set()
 
     staged_files: dict[str, Path] = {}
     for p in sorted(staged_dir.rglob("*")):
+        if p.is_symlink():
+            raise UpdateError(f"Update staging contains a symbolic link: {p}")
         if not p.is_file():
             continue
-        rel = p.relative_to(staged_dir).as_posix()
+        rel = _safe_rel_path(p.relative_to(staged_dir).as_posix(), context="staged update")
         if rel == MANIFEST_FILENAME or is_protected_rel_path(rel):
             continue
+        _resolve_under(staged_dir, rel)
         staged_files[rel] = p
 
     to_remove = sorted(f for f in old_files if f not in staged_files and not is_protected_rel_path(f))
+    # Preflight all destinations before touching the live app; existing symlinks may point outside it.
+    target_paths = {rel: _resolve_under(target_dir, rel) for rel in set(staged_files) | set(to_remove)}
 
     added: list[str] = []
     overwritten: list[str] = []
     removed: list[str] = []
     backed_up: list[str] = []
     created_new: list[str] = []
+    manifest_existed = old_manifest_path.is_file()
 
     try:
+        if manifest_existed:
+            shutil.copy2(old_manifest_path, backup_root / MANIFEST_FILENAME)
         # 1. Back up existing files that will be overwritten or removed.
         for rel in sorted(set(staged_files.keys()) | set(to_remove)):
-            dst = target_dir / rel
+            dst = target_paths[rel]
             if dst.is_file():
                 bkp = backup_root / rel
                 bkp.parent.mkdir(parents=True, exist_ok=True)
@@ -954,7 +1024,7 @@ def sync_folder_update(
 
         # 2. Add new files and overwrite existing app files.
         for rel, src in staged_files.items():
-            dst = target_dir / rel
+            dst = target_paths[rel]
             existed = dst.is_file()
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
@@ -971,7 +1041,7 @@ def sync_folder_update(
 
         # 3. Remove obsolete files from the old release manifest.
         for rel in to_remove:
-            dst = target_dir / rel
+            dst = target_paths[rel]
             if dst.is_file():
                 dst.unlink()
                 removed.append(rel)
@@ -1003,17 +1073,24 @@ def sync_folder_update(
         # Roll back atomically from backup_root.
         for rel in created_new:
             try:
-                (target_dir / rel).unlink(missing_ok=True)
+                target_paths[rel].unlink(missing_ok=True)
             except OSError:
                 pass
         for rel in backed_up:
             try:
                 src_bkp = backup_root / rel
-                dst = target_dir / rel
+                dst = target_paths[rel]
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_bkp, dst)
             except OSError:
                 pass
+        try:
+            if manifest_existed:
+                shutil.copy2(backup_root / MANIFEST_FILENAME, old_manifest_path)
+            else:
+                old_manifest_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     finally:
         shutil.rmtree(backup_root, ignore_errors=True)
@@ -1037,6 +1114,8 @@ def launch_detached_updater(
     tmp_dir = get_data_dir() / ".update_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     backup_dir = tmp_dir / "backup"
+    # Never let remnants of an earlier failed apply act as the current rollback set.
+    shutil.rmtree(backup_dir, ignore_errors=True)
 
     relaunch_exe = str(Path(sys.executable).resolve())
     relaunch_args = ""
@@ -1068,6 +1147,8 @@ function Normalize-RelPath([string]$rel) {{
 }}
 
 function Test-Protected([string]$rel) {{
+    $rawSegments = $rel.Replace('\\', '/').Split('/')
+    if ([System.IO.Path]::IsPathRooted($rel) -or $rel.Contains(':') -or ($rawSegments -contains '..') -or ($rawSegments -contains '.')) {{ return $true }}
     $n = Normalize-RelPath $rel
     if ([string]::IsNullOrWhiteSpace($n)) {{ return $true }}
     $segs = $n -split '/'
@@ -1084,9 +1165,32 @@ function Test-Protected([string]$rel) {{
     return $false
 }}
 
+function Resolve-TargetPath([string]$rel) {{
+    $full = [System.IO.Path]::GetFullPath((Join-Path $target ($rel.Replace('/', '\\'))))
+    $root = [System.IO.Path]::GetFullPath($target).TrimEnd([char[]]@('\\', '/'))
+    $prefix = $root + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {{
+        throw "Update path escapes target: $rel"
+    }}
+    $current = $target
+    foreach ($segment in ($rel -split '/')) {{
+        $current = Join-Path $current $segment
+        if (Test-Path -LiteralPath $current) {{
+            $existing = Get-Item -LiteralPath $current -Force
+            if (($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {{
+                throw "Update path crosses a reparse point: $rel"
+            }}
+        }}
+    }}
+    return $full
+}}
+
 try {{
     $proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
-    if ($proc) {{ $null = $proc.WaitForExit(30000) }}
+    if ($proc -and -not $proc.WaitForExit(180000)) {{
+        Remove-Item -Path {_ps_quote(str(tmp_dir.resolve()))} -Recurse -Force -ErrorAction SilentlyContinue
+        exit 1
+    }}
 }} catch {{}}
 Start-Sleep -Milliseconds 600
 
@@ -1117,10 +1221,17 @@ foreach ($old in $oldFiles) {{
 New-Item -ItemType Directory -Path $backup -Force | Out-Null
 $backedUp = @()
 $createdNew = @()
+$manifestExisted = Test-Path $manifestPath -PathType Leaf
+if ($manifestExisted) {{
+    $manifestItem = Get-Item -LiteralPath $manifestPath -Force
+    if (($manifestItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {{ throw 'App manifest may not be a symlink/reparse point.' }}
+}}
+$manifestBackup = Join-Path $backup '{MANIFEST_FILENAME}'
+if ($manifestExisted) {{ Copy-Item -Path $manifestPath -Destination $manifestBackup -Force }}
 
 try {{
     foreach ($rel in ($stagedFiles.Keys + $toRemove | Select-Object -Unique)) {{
-        $dst = Join-Path $target ($rel.Replace('/', '\\'))
+        $dst = Resolve-TargetPath $rel
         if (Test-Path $dst -PathType Leaf) {{
             $bkp = Join-Path $backup ($rel.Replace('/', '\\'))
             New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($bkp)) -Force | Out-Null
@@ -1130,7 +1241,7 @@ try {{
     }}
 
     foreach ($rel in $stagedFiles.Keys) {{
-        $dst = Join-Path $target ($rel.Replace('/', '\\'))
+        $dst = Resolve-TargetPath $rel
         $existed = Test-Path $dst -PathType Leaf
         New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($dst)) -Force | Out-Null
         Copy-Item -Path $stagedFiles[$rel] -Destination $dst -Force
@@ -1138,7 +1249,7 @@ try {{
     }}
 
     foreach ($rel in $toRemove) {{
-        $dst = Join-Path $target ($rel.Replace('/', '\\'))
+        $dst = Resolve-TargetPath $rel
         if (Test-Path $dst -PathType Leaf) {{
             Remove-Item -Path $dst -Force
             $parent = [System.IO.Path]::GetDirectoryName($dst)
@@ -1154,20 +1265,28 @@ try {{
 
     $manifestObj = @{{ version = $newVersion; commit_sha = $commitSha; files = @($stagedFiles.Keys | Sort-Object) }}
     $manifestJson = $manifestObj | ConvertTo-Json -Depth 4
-    [System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+    $manifestTmp = $manifestPath + '.gdrive_update_tmp'
+    [System.IO.File]::WriteAllText($manifestTmp, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+    Move-Item -Path $manifestTmp -Destination $manifestPath -Force
 }} catch {{
     foreach ($rel in $createdNew) {{
-        $p = Join-Path $target ($rel.Replace('/', '\\'))
+        $p = Resolve-TargetPath $rel
         if (Test-Path $p) {{ Remove-Item -Path $p -Force -ErrorAction SilentlyContinue }}
     }}
     foreach ($rel in $backedUp) {{
         $b = Join-Path $backup ($rel.Replace('/', '\\'))
-        $d = Join-Path $target ($rel.Replace('/', '\\'))
+        $d = Resolve-TargetPath $rel
         if (Test-Path $b) {{
             New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($d)) -Force | Out-Null
             Copy-Item -Path $b -Destination $d -Force -ErrorAction SilentlyContinue
         }}
     }}
+    if ($manifestExisted) {{
+        Copy-Item -Path $manifestBackup -Destination $manifestPath -Force -ErrorAction SilentlyContinue
+    }} else {{
+        Remove-Item -Path $manifestPath -Force -ErrorAction SilentlyContinue
+    }}
+    Remove-Item -Path ($manifestPath + '.gdrive_update_tmp') -Force -ErrorAction SilentlyContinue
     throw
 }}
 
@@ -1247,45 +1366,89 @@ Remove-Item -Path {_ps_quote(str(tmp_dir.resolve()))} -Recurse -Force -ErrorActi
 
     if sys.platform == "darwin" and relaunch_exe.endswith("/Contents/MacOS/" + Path(relaunch_exe).name):
         bundle = str(Path(relaunch_exe).parents[2])
-        relaunch_cmd = f'open "{bundle}"'
-    elif relaunch_args:
-        relaunch_cmd = f'"{relaunch_exe}" {relaunch_args} &'
+        relaunch_cmd = f"open {shlex.quote(bundle)}"
+    elif not getattr(sys, "frozen", False):
+        relaunch_cmd = f"{shlex.quote(relaunch_exe)} {shlex.quote(str(app_root / 'main.py'))} &"
     else:
-        relaunch_cmd = f'"{relaunch_exe}" &'
+        relaunch_cmd = f"{shlex.quote(relaunch_exe)} &"
 
     sh_body = f"""#!/bin/sh
 PID={pid}
-STAGED="{staged_dir.resolve()}"
-TARGET="{app_root}"
-TMP="{tmp_dir.resolve()}"
+STAGED={shlex.quote(str(staged_dir.resolve()))}
+TARGET={shlex.quote(str(app_root))}
+TMP={shlex.quote(str(tmp_dir.resolve()))}
+OLD_LIST={shlex.quote(str(old_list_file.resolve()))}
+NEW_LIST={shlex.quote(str(new_list_file.resolve()))}
+REMOVE_LIST={shlex.quote(str(remove_list_file.resolve()))}
+NEW_MANIFEST={shlex.quote(str(new_manifest_tmp.resolve()))}
 BACKUP="$TMP/backup"
+CREATED="$TMP/created_files.txt"
+MANIFEST_EXISTED=0
+: > "$CREATED"
 mkdir -p "$BACKUP"
 
 i=0
-while kill -0 "$PID" 2>/dev/null && [ $i -lt 60 ]; do
+while kill -0 "$PID" 2>/dev/null && [ $i -lt 360 ]; do
   sleep 0.5
   i=$((i + 1))
 done
+if kill -0 "$PID" 2>/dev/null; then
+  rm -rf "$TMP"
+  exit 1
+fi
 sleep 0.5
 
+safe_rel() {{
+  case "$1" in ""|/*|../*|*/../*|*/..|./*|*/./*|*/.|*:*|*\\\\*) return 1 ;; esac
+  return 0
+}}
+target_is_safe() {{
+  safe_rel "$1" || return 1
+  # Keep caller variables (notably the outer manifest-list `rel`) untouched.
+  check_rel=$1
+  check_path=$TARGET
+  while [ -n "$check_rel" ]; do
+    check_part=${{check_rel%%/*}}
+    if [ "$check_rel" = "$check_part" ]; then check_rel=""; else check_rel=${{check_rel#*/}}; fi
+    check_path="$check_path/$check_part"
+    [ -L "$check_path" ] && return 1
+  done
+  return 0
+}}
 rollback() {{
+  trap - ERR
+  if [ -f "$CREATED" ]; then
+    while IFS= read -r rel; do
+      target_is_safe "$rel" && rm -f "$TARGET/$rel" 2>/dev/null || true
+    done < "$CREATED"
+  fi
+
   if [ -d "$BACKUP" ]; then
     (cd "$BACKUP" && find . -type f) | while IFS= read -r rel; do
       rel="${{rel#./}}"
+      target_is_safe "$rel" || continue
       mkdir -p "$TARGET/$(dirname "$rel")"
       cp -p "$BACKUP/$rel" "$TARGET/$rel" 2>/dev/null || true
     done
   fi
+  if [ "$MANIFEST_EXISTED" -eq 0 ]; then rm -f "$TARGET/{MANIFEST_FILENAME}"; fi
   rm -rf "$TMP"
   exit 1
 }}
 
 trap rollback ERR 2>/dev/null || true
 
-# Backup files to be overwritten or removed
-for listf in "{new_list_file}" "{remove_list_file}"; do
+# Backup the manifest and files to be overwritten or removed
+if [ -L "$TARGET/{MANIFEST_FILENAME}" ]; then rm -rf "$TMP"; exit 1; fi
+if [ -f "$TARGET/{MANIFEST_FILENAME}" ]; then
+  MANIFEST_EXISTED=1
+  cp -p "$TARGET/{MANIFEST_FILENAME}" "$BACKUP/{MANIFEST_FILENAME}.tmp" || rollback
+  mv -f "$BACKUP/{MANIFEST_FILENAME}.tmp" "$BACKUP/{MANIFEST_FILENAME}" || rollback
+fi
+for listf in "$NEW_LIST" "$REMOVE_LIST"; do
   while IFS= read -r rel; do
     [ -z "$rel" ] && continue
+    target_is_safe "$rel" || rollback
     if [ -f "$TARGET/$rel" ]; then
       mkdir -p "$BACKUP/$(dirname "$rel")"
       cp -p "$TARGET/$rel" "$BACKUP/$rel" || rollback
@@ -1296,18 +1459,21 @@ done
 # Add and overwrite files
 while IFS= read -r rel; do
   [ -z "$rel" ] && continue
+  target_is_safe "$rel" || rollback
   mkdir -p "$TARGET/$(dirname "$rel")" || rollback
+  if [ ! -e "$TARGET/$rel" ]; then printf '%s\\n' "$rel" >> "$CREATED"; fi
   cp -p "$STAGED/$rel" "$TARGET/$rel" || rollback
-done < "{new_list_file}"
+done < "$NEW_LIST"
 
 # Remove obsolete app files
 while IFS= read -r rel; do
   [ -z "$rel" ] && continue
-  rm -f "$TARGET/$rel"
+  target_is_safe "$rel" || rollback
+  rm -f "$TARGET/$rel" || rollback
   rmdir -p "$(dirname "$TARGET/$rel")" 2>/dev/null || true
-done < "{remove_list_file}"
+done < "$REMOVE_LIST"
 
-cp -f "{new_manifest_tmp}" "$TARGET/{MANIFEST_FILENAME}" || rollback
+cp -f "$NEW_MANIFEST" "$TARGET/{MANIFEST_FILENAME}" || rollback
 {relaunch_cmd}
 sleep 1
 rm -rf "$TMP"
