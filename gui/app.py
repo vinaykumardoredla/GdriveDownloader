@@ -1846,10 +1846,23 @@ class GdriveDownloaderApp:
                 pass
         self._url_trace_after_id = self.root.after(120, self._on_url_changed)
 
+    def _clear_displayed_files(self) -> None:
+        """Clear the current file-list view without touching downloaded files or saved state."""
+        self._items_list = []
+        self._items_by_uid = {}
+        self._summary = {}
+        self._preview_ready_key = None
+        self._preview_pending_key = None
+        self._pending_progress = None
+        self._refresh_tree()
+        self._set_progress_summary()
+
     def _on_url_changed(self) -> None:
         self._url_trace_after_id = None
         self._smart_dismissed_key = None
         self._cancel_net_retry()
+        if not self._get_url_text() and not self.engine.is_running:
+            self._clear_displayed_files()
         self._update_url_badge()
         self._refresh_smart_detection()
         self._update_buttons()
@@ -2880,6 +2893,8 @@ class GdriveDownloaderApp:
         self._hide_access_warning()
         self._has_placeholder = False
         self.url_text.delete("1.0", "end")
+        if not self.engine.is_running:
+            self._clear_displayed_files()
         if self.root.focus_get() != self.url_text:
             self._set_placeholder()
         self._update_url_badge()
