@@ -430,13 +430,13 @@ class UpdateDialog(tk.Toplevel):
                 "data/, downloads/, .venv/, and shortcuts stay untouched."
             )
         else:
-            self._headline_var.set(f"New version available: v{info.latest_version}" if info.has_update else f"Up to date (v{info.current_version})")
-            meta = f"Current: v{info.current_version}"
+            self._headline_var.set("Update available" if info.has_update else "Up to date")
+            meta_parts = []
             if info.asset_size > 0:
-                meta += f"  •  {format_bytes(info.asset_size)}"
+                meta_parts.append(format_bytes(info.asset_size))
             if info.expected_sha256:
-                meta += "  •  SHA-256 verified"
-            self._meta_var.set(meta)
+                meta_parts.append("SHA-256 verified")
+            self._meta_var.set("  •  ".join(meta_parts))
             self._notes_label_var.set("What's new:")
             self._btn_view.configure(text="View on GitHub")
             if info.has_update:
@@ -529,7 +529,7 @@ class UpdateDialog(tk.Toplevel):
             ]
         else:
             lines = [
-                f"Install version v{self.info.latest_version} (current v{self.info.current_version})?",
+                "Install the latest update?",
                 "",
                 "Your settings and downloaded files will NOT be touched.",
                 "",
@@ -600,7 +600,7 @@ class UpdateDialog(tk.Toplevel):
         self.btn_update.configure(state="normal")
         self._btn_rescan.configure(state="normal")
         self.btn_later.configure(text="Close")
-        self.status_var.set("Update failed — your current version was not changed.")
+        self.status_var.set("Update failed — your app files were not changed.")
         messagebox.showerror("Update Failed", str(exc), parent=self)
 
 
@@ -669,10 +669,7 @@ class SettingsDialog(tk.Toplevel):
             if available_update.update_mode == "repo_sync":
                 initial_upd_msg = f"✓ Changes found: {available_update.diff_summary} ({available_update.latest_version})"
             else:
-                initial_upd_msg = (
-                    f"✓ New version available: v{available_update.latest_version} "
-                    f"(you have v{available_update.current_version})"
-                )
+                initial_upd_msg = "✓ Update available"
         else:
             initial_upd_msg = "Click Check Now to compare your files against the live GitHub repo."
         self._upd_status_var = tk.StringVar(value=initial_upd_msg)
@@ -845,13 +842,12 @@ class SettingsDialog(tk.Toplevel):
         upd_tab_label = "  Updates ●  " if self._update_unread else "  Updates  "
         tabs.add(upd_tab, text=upd_tab_label)
 
-        app_ver, _ = get_release_info()
         mode_text = "Portable folder" if is_portable_mode() else "Source project"
-        ver_box = ttk.LabelFrame(upd_tab, text="Version", padding=12)
+        ver_box = ttk.LabelFrame(upd_tab, text="App Updates", padding=12)
         ver_box.pack(fill="x", pady=(0, 12))
         ttk.Label(
             ver_box,
-            text=f"Installed: v{app_ver}  •  {mode_text}",
+            text=mode_text,
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w")
         self._upd_status_lbl = ttk.Label(ver_box, textvariable=self._upd_status_var, style="Muted.TLabel")
@@ -876,19 +872,19 @@ class SettingsDialog(tk.Toplevel):
         if self._pending_update_info and self._pending_update_info.has_update:
             self._btn_install_upd.pack(side="left", padx=(8, 0))
 
-        repo_box = ttk.LabelFrame(upd_tab, text="Update Source (GitHub — Fixed)", padding=12)
+        repo_box = ttk.LabelFrame(upd_tab, text="Update Source (GitHub)", padding=12)
         repo_box.pack(fill="x")
         repo_box.columnconfigure(1, weight=1)
-        _, fixed_repo = get_release_info()
+        _, repo_slug = get_release_info()
         ttk.Label(repo_box, text="GitHub Repo:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
         ttk.Label(
             repo_box,
-            text=f"https://github.com/{fixed_repo}",
+            text=f"https://github.com/{repo_slug}",
             style="CardTitle.TLabel",
         ).grid(row=0, column=1, sticky="w", pady=3)
         ttk.Label(
             repo_box,
-            text="Locked to the official repository so updates cannot be changed or redirected.",
+            text="Official repository used for checking and syncing updates.",
             style="Muted.TLabel",
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 6))
         ttk.Checkbutton(
@@ -1131,7 +1127,7 @@ class SettingsDialog(tk.Toplevel):
                 self._upd_status_var.set(f"✓ Updates found: {info.diff_summary} ({info.latest_version})")
                 self._btn_install_upd.configure(text="View Changes & Sync")
             else:
-                self._upd_status_var.set(f"✓ New version available: v{info.latest_version} (you have v{info.current_version})")
+                self._upd_status_var.set("✓ Update available")
                 self._btn_install_upd.configure(text="View & Install Update")
             self._btn_install_upd.pack(side="left", padx=(8, 0))
         elif info:
@@ -1139,7 +1135,7 @@ class SettingsDialog(tk.Toplevel):
             if info.update_mode == "repo_sync":
                 self._upd_status_var.set(f"✓ Up to date with {info.repo} ({info.latest_version}).")
             else:
-                self._upd_status_var.set(f"✓ You are up to date (v{info.current_version}).")
+                self._upd_status_var.set("✓ You are up to date.")
 
     def _open_found_update(self) -> None:
         self._mark_update_seen()
@@ -1365,9 +1361,6 @@ class GdriveDownloaderApp:
             command=self._on_cycle_theme,
         )
         self.btn_theme.pack(side="right", padx=(0, 8))
-
-        self._version_label = ttk.Label(hdr, text=f"v{self._app_version}", style="Muted.TLabel")
-        self._version_label.pack(side="right", padx=(0, 10))
 
         # Main workspace container
         self.body = ttk.Frame(self.root, style="App.TFrame", padding=(14, 12, 14, 12))
@@ -3100,7 +3093,7 @@ class GdriveDownloaderApp:
         self._update_info_available = info
         self._update_unread = True
         self._paint_settings_unread_dot()
-        self._append_log("INFO", f"Update available: v{info.latest_version} (current v{info.current_version}).")
+        self._append_log("INFO", "Update available on GitHub.")
 
     def _clear_update_unread(self) -> None:
         if not self._update_unread:
@@ -3239,7 +3232,7 @@ class GdriveDownloaderApp:
             if info.update_mode == "repo_sync":
                 self.toast.show(f"✓ Up to date with {info.repo} ({info.latest_version})")
             else:
-                self.toast.show(f"✓ Up to date (v{info.current_version})")
+                self.toast.show("✓ You are up to date")
 
     def _apply_staged_update(self, staged_dir, new_version: str, commit_sha: str = "") -> None:
         self._clear_update_unread()
@@ -3247,7 +3240,7 @@ class GdriveDownloaderApp:
             ok = messagebox.askyesno(
                 "Pause Download to Update?",
                 "A download is currently active.\n\n"
-                "Pause safely, save progress, and restart with the new version now?",
+                "Pause safely, save progress, and restart to apply the update now?",
                 parent=self.root,
             )
             if not ok:
