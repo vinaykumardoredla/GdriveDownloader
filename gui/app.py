@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Optional
 import webbrowser
@@ -1434,12 +1435,12 @@ class GdriveDownloaderApp:
         )
         self._smart_banner_label.pack(side="left", fill="x", expand=True)
 
-        # Primary Action Bar — crisp discoverable buttons
+        #         # Primary Action Bar – crisp discoverable buttons
         action_row = ttk.Frame(self.body, style="App.TFrame")
         action_row.pack(fill="x", pady=(0, 6))
 
         self.btn_primary = ttk.Button(
-            action_row, text="Download Files", style="Accent.TButton", command=self._on_primary_click
+            action_row, text="Download Files", style="Control.TButton", command=self._on_primary_click
         )
         self.btn_primary.pack(side="left", padx=(0, 8))
 
@@ -1447,21 +1448,24 @@ class GdriveDownloaderApp:
             action_row,
             text="Preview First",
             style="Control.TButton",
-            command=lambda: self._start_run("scan_only"),
+            command=self._on_preview_click,
         )
         self.btn_preview.pack(side="left")
 
-        self.btn_cancel = ttk.Button(
-            action_row, text="Cancel", style="Control.TButton", command=self._on_cancel_session
-        )
-        # Tooltips for Pause/Cancel clarity.
+        # Tooltips
+        self._add_tooltip(self.btn_primary, "Click to start download, click again to stop safely")
+        self._add_tooltip(self.btn_preview, "Click to scan and preview, click again to stop")
+
+        # Underline-on-hover for all action buttons
+        self._add_hover_underline(self.btn_primary)
+        self._add_hover_underline(self.btn_preview)
         self._add_tooltip(self.btn_primary, "Pause — save exact progress, keep temp file, resume later from same spot")
-        self._add_tooltip(self.btn_cancel, "Cancel — stop download, DELETE temp file (.gdrive_part), clear queue")
 
         self.btn_toggle_details = ttk.Button(
             action_row, text="Hide Files", style="Secondary.TButton", command=self._on_toggle_details
         )
         self.btn_toggle_details.pack(side="right")
+        self._add_hover_underline(self.btn_toggle_details)
 
         # Progress Card (always easy to read at a glance)
         pg_outer, pg_card = self._make_card(self.body, padding=9)
@@ -1630,6 +1634,14 @@ class GdriveDownloaderApp:
             pady=6,
         )
         self.log_text.pack(fill="both", expand=True)
+
+        def bind_button_hover(parent: tk.Misc) -> None:
+            for child in parent.winfo_children():
+                if isinstance(child, ttk.Button):
+                    self._add_hover_underline(child)
+                bind_button_hover(child)
+
+        bind_button_hover(self.root)
 
     def _apply_theme(self, p: ThemePalette, *, update_titlebar: bool = True) -> None:
         self.palette = p
@@ -3110,7 +3122,9 @@ class GdriveDownloaderApp:
 
     def _on_primary_click(self) -> None:
         if self.engine.is_running:
-            self._on_pause()
+            self.engine.request_stop()
+            self.phase_var.set("Stopping safely and saving progress…")
+            self.btn_primary.configure(text="Stopping…", state="disabled")
             return
         self._cancel_net_retry()
         raw_text = self._get_url_text()
@@ -3223,43 +3237,64 @@ class GdriveDownloaderApp:
         widget.bind("<Leave>", leave, add="+")
         widget.bind("<Destroy>", lambda _e: tip.destroy(), add="+")
 
-    def _on_pause(self) -> None:
+    def _add_hover_underline(self, btn: ttk.Button) -> None:
+        """Underline a button label on hover without changing its normal appearance."""
+        if getattr(btn, "_hover_underline_bound", False):
+            return
+        btn._hover_underline_bound = True
+        try:
+            style = ttk.Style(btn)
+            font_spec = style.lookup(btn.cget("style") or "TButton", "font") or ("Segoe UI", 9)
+            normal_font = tkfont.Font(root=btn, font=font_spec)
+            hover_font = tkfont.Font(root=btn, font=font_spec)
+            hover_font.configure(underline=1)
+        except (tk.TclError, TypeError):
+            normal_font = tkfont.Font(root=btn, family="Segoe UI", size=9)
+            hover_font = tkfont.Font(root=btn, family="Segoe UI", size=9, underline=1)
+
+        def on_enter(_event):
+            if str(btn.cget("state")) != "disabled":
+                btn.configure(font=hover_font)
+
+        def on_leave(_event):
+            try:
+                btn.configure(font=normal_font)
+            except tk.TclError:
+                pass
+
+        btn.bind("<Enter>", on_enter, add="+")
+        btn.bind("<Leave>", on_leave, add="+")
+
+    def _on_preview_click(self) -> None:
+        """Toggle preview scan: start if idle, stop if running."""
         if self.engine.is_running:
-            self.engine.request_pause()
-            self.phase_var.set("Pausing & saving progress…")
-            self.btn_primary.configure(state="disabled", text="Pausing…")
-            self.btn_cancel.configure(state="disabled")
+            if self._active_run_mode == "scan_only":
+                self.engine.request_stop()
+                self.phase_var.set("Stopping preview…")
+                self.btn_preview.configure(text="Stopping…", state="disabled")
+            else:
+                # If a download is running, don't interrupt it from preview button
+                self.toast.show("Download in progress – use Download Files button to pause")
+            return
+        self._cancel_net_retry()
+        raw_text = self._get_url_text()
+        dest = self.dest_var.get().strip()
+        if raw_text:
+            self._start_run("scan_only")
+            return
+        self.toast.show("Paste a Google Drive link in Step 1 first")
+        self.url_text.focus_set()
+
+    def _on_pause(self) -> None:
+        """Legacy callback; the primary button now performs a graceful stop."""
+        if self.engine.is_running:
+            self.engine.request_stop()
+            self.phase_var.set("Stopping safely and saving progress…")
+            self.btn_primary.configure(text="Stopping…", state="disabled")
 
     def _on_cancel_session(self) -> None:
-        if not self.engine.is_running:
-            return
-        # Show how much partial data would be lost.
-        part_total = 0
-        dest = self.dest_var.get().strip()
-        if dest and os.path.isdir(dest):
-            for root, _dirs, files in os.walk(dest):
-                for fname in files:
-                    if fname.endswith(".gdrive_part"):
-                        try:
-                            part_total += os.path.getsize(os.path.join(root, fname))
-                        except OSError:
-                            pass
-        part_msg = f" ({format_bytes(part_total)} of partial progress will be lost)" if part_total > 0 else ""
-        choice = messagebox.askyesno(
-            "Cancel & Clear Queue?",
-            f"Cancel stops this download, removes unfinished temp files (.gdrive_part), "
-            f"and clears the queue.{part_msg}\n\n"
-            "Already saved files will NOT be deleted.\n\n"
-            "Choose 'Yes' to cancel & clear, or 'No' to keep going "
-            "(use Pause if you want to resume later).",
-            parent=self.root,
-        )
-        if not choice:
-            return
-        self.engine.request_cancel()
-        self.phase_var.set("Cancelling & cleaning temp files…")
-        self.btn_primary.configure(state="disabled")
-        self.btn_cancel.configure(state="disabled")
+        """Legacy callback retained for compatibility; no cancel control is shown."""
+        self._on_pause()
 
     def _on_copy_log(self) -> None:
         self.root.clipboard_clear()
@@ -3289,22 +3324,15 @@ class GdriveDownloaderApp:
 
     def _update_buttons(self) -> None:
         running = self.engine.is_running
-
-        if running:
-            self.btn_primary.configure(text="Pause", state="normal")
-            if self.btn_preview.winfo_ismapped():
-                self.btn_preview.pack_forget()
-            if not self.btn_cancel.winfo_ismapped():
-                self.btn_cancel.pack(side="left", after=self.btn_primary)
-            self.btn_cancel.configure(state="normal")
+        if running and self._active_run_mode == "scan_only":
+            self.btn_primary.configure(text="Download Files", state="disabled")
+            self.btn_preview.configure(text="Stop Preview", state="normal")
+        elif running:
+            self.btn_primary.configure(text="Stop Download", state="normal")
+            self.btn_preview.configure(text="Preview First", state="disabled")
         else:
-            if self.btn_cancel.winfo_ismapped():
-                self.btn_cancel.pack_forget()
-            if not self.btn_preview.winfo_ismapped():
-                self.btn_preview.pack(side="left", after=self.btn_primary)
-            self.btn_preview.configure(state="normal")
             self.btn_primary.configure(text="Download Files", state="normal")
-
+            self.btn_preview.configure(text="Preview First", state="normal")
         self.btn_settings.configure(state="disabled" if running else "normal")
         self._update_inspector()
 
