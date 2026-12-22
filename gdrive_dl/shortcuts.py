@@ -627,15 +627,6 @@ def remove_local_shortcut() -> bool:
     return _remove_path(get_local_shortcut_path())
 
 
-def shortcut_status() -> dict[str, Optional[Path]]:
-    d = get_desktop_shortcut_path()
-    s = get_start_menu_shortcut_path()
-    return {
-        "desktop": d if (d.exists() or d.is_symlink()) else None,
-        "start_menu": s if (s.exists() or s.is_symlink()) else None,
-    }
-
-
 def detailed_shortcut_status() -> dict[str, dict[str, object]]:
     """Return existence, freshness, and recorded directory using a single COM session on Windows."""
     d_path = get_desktop_shortcut_path()

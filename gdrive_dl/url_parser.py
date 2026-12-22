@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable, Optional
+from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .models import ItemKind, ParsedUrl
@@ -228,10 +228,3 @@ def parse_urls_from_text(text: str) -> tuple[list[ParsedUrl], list[str]]:
                 )
 
     return [parsed_by_id[i] for i in order], invalid
-
-
-def deduplicate_parsed_urls(items: Iterable[ParsedUrl]) -> list[ParsedUrl]:
-    """Deduplicate an iterable of ParsedUrl instances by item_id."""
-    text = "\n".join(p.original_url for p in items)
-    result, _ = parse_urls_from_text(text)
-    return result

@@ -164,14 +164,6 @@ class StateStore:
             finally:
                 self._conn.close()
 
-    def set_meta(self, key: str, value: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
-                (key, value),
-            )
-            self._conn.commit()
-
     def get_meta(self, key: str, default: str = "") -> str:
         with self._lock:
             row = self._conn.execute(
@@ -285,33 +277,6 @@ class StateStore:
                 ),
             )
             self._conn.commit()
-
-    def get_folders(self, root_id: Optional[str] = None) -> list[FolderRecord]:
-        with self._lock:
-            if root_id:
-                rows = self._conn.execute(
-                    "SELECT * FROM folders WHERE root_id = ? ORDER BY local_rel_path ASC",
-                    (root_id,),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM folders ORDER BY local_rel_path ASC"
-                ).fetchall()
-        return [
-            FolderRecord(
-                folder_id=r["folder_id"],
-                root_id=r["root_id"],
-                parent_id=r["parent_id"],
-                name=r["name"],
-                local_rel_path=r["local_rel_path"],
-                resource_key=r["resource_key"],
-                scanned=bool(r["scanned"]),
-                scan_error=r["scan_error"] or "",
-                entry_count=int(r["entry_count"] or 0),
-                truncated_warning=r["truncated_warning"] or "",
-            )
-            for r in rows
-        ]
 
     def get_child_name_map(self, root_id: str, parent_id: str) -> dict[str, str]:
         """Return mapping `{child_id: basename}` already assigned in a folder."""

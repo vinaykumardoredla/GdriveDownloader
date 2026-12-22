@@ -11,7 +11,7 @@ import sys
 APP_NAME = "Google Drive Bulk Downloader"
 APP_ID = "GdriveDownloader"
 APP_VERSION = "1.0.0"
-DEFAULT_GITHUB_REPO = ""  # Optional fallback "owner/repo"; GitHub Actions stamps assets/release_info.json automatically.
+DEFAULT_GITHUB_REPO = "vinaykumardoredla/GdriveDownloader"  # Live repo for updates; GitHub Actions stamps assets/release_info.json on releases.
 PORTABLE_FLAG_NAME = "portable.flag"
 MANIFEST_FILENAME = ".app_manifest.json"
 RELEASE_INFO_REL = os.path.join("assets", "release_info.json")

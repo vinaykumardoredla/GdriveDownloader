@@ -255,6 +255,7 @@ class AppSettings:
     api_key: str = ""
     github_repo: str = ""
     auto_check_updates: bool = True
+    update_check_interval_min: int = 30
     auto_update_shortcuts: bool = True
     auto_resume_on_launch: bool = False
     auto_resume_on_reconnect: bool = True
@@ -262,7 +263,7 @@ class AppSettings:
     shortcut_prompt_dismissed: bool = False
     last_app_dir: str = ""
     theme_mode: str = "auto"  # "auto" | "light" | "dark"
-    window_geometry: str = "960x690"
+    window_geometry: str = "980x710"
     stop_on_consecutive_network_errors: int = 5
 
     def export_format_for(self, kind: ItemKind) -> Optional[str]:
@@ -284,6 +285,7 @@ class AppSettings:
         self.request_timeout_s = max(10, min(300, int(self.request_timeout_s)))
         self.speed_limit_kbps = max(0, int(self.speed_limit_kbps))
         self.min_free_disk_mb = max(0, int(self.min_free_disk_mb))
+        self.update_check_interval_min = max(5, min(1440, int(self.update_check_interval_min)))
         self.verify_parallel_workers = max(0, min(16, int(self.verify_parallel_workers)))
         self.stop_on_consecutive_network_errors = max(
             1, min(50, int(self.stop_on_consecutive_network_errors))

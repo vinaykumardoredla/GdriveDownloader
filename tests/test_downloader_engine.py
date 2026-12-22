@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from gdrive_dl.drive_client import DriveClient
 from gdrive_dl.engine import DownloadEngine, LOCK_FILENAME, clear_session, export_report
-from gdrive_dl.models import AppSettings, EngineEvent, ItemKind, ItemStatus
+from gdrive_dl.models import AppSettings, EngineEvent, ItemStatus
 from gdrive_dl.path_utils import get_part_path
 from gdrive_dl.state_store import StateStore
 from gdrive_dl.url_parser import parse_urls_from_text

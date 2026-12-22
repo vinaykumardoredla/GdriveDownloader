@@ -59,6 +59,7 @@ from gdrive_dl.state_store import StateStore, has_state_db, inspect_task_progres
 from gdrive_dl.updater import (
     UpdateError,
     UpdateInfo,
+    check_for_repo_updates,
     check_for_updates,
     download_and_verify_update,
     launch_detached_updater,
@@ -232,12 +233,65 @@ class ShortcutPromptDialog(tk.Toplevel):
         self._on_done(add_d, add_m, add_l, dismiss)
 
 
+def _diff_colors(palette: ThemePalette) -> dict[str, str]:
+    """IDE-style high-contrast green/amber/red colors for + / ~ / - diff lines."""
+    if palette.is_dark:
+        return {
+            "add_fg": "#66DF8A",
+            "add_bg": "#122B1B",
+            "chg_fg": "#F5C76B",
+            "chg_bg": "#2C2411",
+            "rem_fg": "#FF8585",
+            "rem_bg": "#351618",
+        }
+    return {
+        "add_fg": "#137333",
+        "add_bg": "#E6F4EA",
+        "chg_fg": "#8A5300",
+        "chg_bg": "#FEF7E0",
+        "rem_fg": "#B31412",
+        "rem_bg": "#FCE8E6",
+    }
+
+
+def _populate_diff_text(widget: scrolledtext.ScrolledText, info: UpdateInfo, palette: ThemePalette) -> None:
+    """Render update notes / repo changes with IDE-style green (+), amber (~), and red (-) highlighting."""
+    dc = _diff_colors(palette)
+    widget.configure(state="normal")
+    widget.delete("1.0", "end")
+    widget.tag_configure("diff_add", foreground=dc["add_fg"], background=dc["add_bg"])
+    widget.tag_configure("diff_chg", foreground=dc["chg_fg"], background=dc["chg_bg"])
+    widget.tag_configure("diff_rem", foreground=dc["rem_fg"], background=dc["rem_bg"])
+    widget.tag_configure("hdr_add", foreground=dc["add_fg"], font=("Segoe UI", 9, "bold"))
+    widget.tag_configure("hdr_chg", foreground=dc["chg_fg"], font=("Segoe UI", 9, "bold"))
+    widget.tag_configure("hdr_rem", foreground=dc["rem_fg"], font=("Segoe UI", 9, "bold"))
+
+    text = info.release_notes or ("Everything is up to date." if not info.has_update else "Bug fixes and improvements.")
+    for idx, line in enumerate(text.splitlines()):
+        prefix = "\n" if idx > 0 else ""
+        stripped = line.lstrip()
+        if stripped.startswith("+ "):
+            widget.insert("end", prefix + line, "diff_add")
+        elif stripped.startswith("- "):
+            widget.insert("end", prefix + line, "diff_rem")
+        elif stripped.startswith("~ "):
+            widget.insert("end", prefix + line, "diff_chg")
+        elif stripped.startswith("Added ("):
+            widget.insert("end", prefix + line, "hdr_add")
+        elif stripped.startswith("Removed ("):
+            widget.insert("end", prefix + line, "hdr_rem")
+        elif stripped.startswith("Changed"):
+            widget.insert("end", prefix + line, "hdr_chg")
+        else:
+            widget.insert("end", prefix + line)
+    widget.configure(state="disabled")
+
+
 class UpdateDialog(tk.Toplevel):
-    """Minimal monochrome dialog to review a GitHub release and apply a portable update."""
+    """Monochrome dialog with IDE-style green/red +/- diff, live Rescan, and confirmation before updating."""
 
     def __init__(self, parent: tk.Misc, info: UpdateInfo, palette: ThemePalette, on_apply_callback):
         super().__init__(parent)
-        self.title("Update Available")
         self.palette = palette
         self.configure(bg=palette.bg_app)
         self.resizable(False, False)
@@ -247,6 +301,7 @@ class UpdateDialog(tk.Toplevel):
         self._on_apply = on_apply_callback
         self._cancel_event = threading.Event()
         self._working = False
+        self._rescanning = False
         self._closed = False
         self._ui_queue: "queue.Queue" = queue.Queue()
         self._ui_poll_after_id: Optional[str] = None
@@ -259,26 +314,34 @@ class UpdateDialog(tk.Toplevel):
         card = ttk.Frame(border, style="Card.TFrame", padding=14)
         card.pack(fill="both", expand=True, padx=1, pady=1)
 
+        self._headline_var = tk.StringVar()
+        self._meta_var = tk.StringVar()
+        self._notes_label_var = tk.StringVar()
+        self.status_var = tk.StringVar()
+
         ttk.Label(
             card,
-            text=f"New version available: v{info.latest_version}",
+            textvariable=self._headline_var,
             font=("Segoe UI", 12, "bold"),
             foreground=palette.fg_primary,
         ).pack(anchor="w")
-        meta = f"Current: v{info.current_version}"
-        if info.asset_size > 0:
-            meta += f"  •  {format_bytes(info.asset_size)}"
-        if info.expected_sha256:
-            meta += "  •  SHA-256 verified"
-        ttk.Label(card, text=meta, style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+        ttk.Label(card, textvariable=self._meta_var, style="Muted.TLabel").pack(anchor="w", pady=(2, 6))
 
-        ttk.Label(card, text="What's new:", style="CardTitle.TLabel").pack(anchor="w")
-        notes = scrolledtext.ScrolledText(
+        # Compact IDE-style +N  ~N  -N badge strip
+        self._diff_badge_row = tk.Frame(card, bg=palette.bg_card)
+        self._diff_badge_row.pack(fill="x", pady=(0, 8))
+        dc = _diff_colors(palette)
+        self._lbl_add = tk.Label(self._diff_badge_row, bg=dc["add_bg"], fg=dc["add_fg"], font=("Segoe UI", 9, "bold"), padx=7, pady=2)
+        self._lbl_chg = tk.Label(self._diff_badge_row, bg=dc["chg_bg"], fg=dc["chg_fg"], font=("Segoe UI", 9, "bold"), padx=7, pady=2)
+        self._lbl_rem = tk.Label(self._diff_badge_row, bg=dc["rem_bg"], fg=dc["rem_fg"], font=("Segoe UI", 9, "bold"), padx=7, pady=2)
+
+        ttk.Label(card, textvariable=self._notes_label_var, style="CardTitle.TLabel").pack(anchor="w")
+        self._notes = scrolledtext.ScrolledText(
             card,
-            height=7,
-            width=54,
+            height=9,
+            width=60,
             wrap="word",
-            font=("Segoe UI", 9),
+            font=("Consolas", 9),
             bg=palette.bg_input,
             fg=palette.fg_primary,
             insertbackground=palette.fg_primary,
@@ -286,13 +349,8 @@ class UpdateDialog(tk.Toplevel):
             bd=1,
             highlightthickness=0,
         )
-        notes.pack(fill="both", expand=True, pady=(4, 10))
-        notes.insert("1.0", info.release_notes or "Bug fixes and improvements.")
-        notes.configure(state="disabled")
+        self._notes.pack(fill="both", expand=True, pady=(4, 10))
 
-        self.status_var = tk.StringVar(
-            value="Your settings and downloaded files stay untouched during updates."
-        )
         self.pb = ttk.Progressbar(
             card, style="MonoMain.Horizontal.TProgressbar", mode="determinate", maximum=100.0
         )
@@ -301,23 +359,32 @@ class UpdateDialog(tk.Toplevel):
 
         btns = ttk.Frame(outer, style="App.TFrame")
         btns.pack(fill="x")
-        ttk.Button(
+        self._btn_view = ttk.Button(
             btns,
-            text="View on GitHub",
+            text="View Commit",
             style="Secondary.TButton",
-            command=lambda: webbrowser.open(info.release_url),
-        ).pack(side="left")
+            command=lambda: webbrowser.open(self.info.release_url),
+        )
+        self._btn_view.pack(side="left")
+        self._btn_rescan = ttk.Button(
+            btns,
+            text="Rescan",
+            style="Secondary.TButton",
+            command=self._rescan_now,
+        )
+        self._btn_rescan.pack(side="left", padx=(6, 0))
 
         self.btn_later = ttk.Button(btns, text="Later", style="Secondary.TButton", command=self._on_cancel)
         self.btn_later.pack(side="right", padx=(8, 0))
         self.btn_update = ttk.Button(
             btns,
-            text="Update & Restart" if info.asset_url else "Open Release Page",
+            text="Sync & Restart",
             style="Accent.TButton",
             command=self._start_update,
         )
         self.btn_update.pack(side="right")
 
+        self._render_info(info)
         self.protocol("WM_DELETE_WINDOW", self._on_cancel)
         self.update_idletasks()
         apply_windows_titlebar_theme(self, palette.is_dark)
@@ -325,6 +392,85 @@ class UpdateDialog(tk.Toplevel):
         py = parent.winfo_rooty() + max(0, (parent.winfo_height() - self.winfo_height()) // 2)
         self.geometry(f"+{max(20, px)}+{max(20, py)}")
         self._poll_ui_queue()
+
+    def _render_info(self, info: UpdateInfo) -> None:
+        self.info = info
+        is_repo_sync = info.update_mode == "repo_sync"
+        self.title(
+            ("Repository Updates Found" if info.has_update else "Up to Date")
+            if is_repo_sync
+            else ("Update Available" if info.has_update else "Up to Date")
+        )
+        for lbl in (self._lbl_add, self._lbl_chg, self._lbl_rem):
+            lbl.pack_forget()
+
+        if is_repo_sync:
+            if info.has_update:
+                self._headline_var.set(f"Updates found on {info.repo}")
+                self._meta_var.set(f"{info.latest_version}  •  Click Sync & Restart to confirm and apply")
+                self._notes_label_var.set("Changes found (+ added, ~ overwritten, - removed):")
+                self.btn_update.configure(text="Sync & Restart", state="normal")
+            else:
+                self._headline_var.set(f"Up to date with {info.repo}")
+                self._meta_var.set(f"{info.latest_version}  •  No differences found")
+                self._notes_label_var.set("Status:")
+                self.btn_update.configure(text="Up to Date", state="disabled")
+            if info.added_files:
+                self._lbl_add.configure(text=f"+ {len(info.added_files)} added")
+                self._lbl_add.pack(side="left", padx=(0, 6))
+            if info.changed_files:
+                self._lbl_chg.configure(text=f"~ {len(info.changed_files)} changed")
+                self._lbl_chg.pack(side="left", padx=(0, 6))
+            if info.removed_files:
+                self._lbl_rem.configure(text=f"- {len(info.removed_files)} removed")
+                self._lbl_rem.pack(side="left", padx=(0, 6))
+            self._btn_view.configure(text="View Commit")
+            self.status_var.set(
+                "Verifies GitHub blob SHA-1 for every file. "
+                "data/, downloads/, .venv/, and shortcuts stay untouched."
+            )
+        else:
+            self._headline_var.set(f"New version available: v{info.latest_version}" if info.has_update else f"Up to date (v{info.current_version})")
+            meta = f"Current: v{info.current_version}"
+            if info.asset_size > 0:
+                meta += f"  •  {format_bytes(info.asset_size)}"
+            if info.expected_sha256:
+                meta += "  •  SHA-256 verified"
+            self._meta_var.set(meta)
+            self._notes_label_var.set("What's new:")
+            self._btn_view.configure(text="View on GitHub")
+            if info.has_update:
+                self.btn_update.configure(text="Update & Restart" if info.asset_url else "Open Release Page", state="normal")
+            else:
+                self.btn_update.configure(text="Up to Date", state="disabled")
+            self.status_var.set("Your settings and downloaded files stay untouched during updates.")
+
+        _populate_diff_text(self._notes, info, self.palette)
+
+    def _rescan_now(self) -> None:
+        if self._working or self._rescanning:
+            return
+        self._rescanning = True
+        self._btn_rescan.configure(state="disabled", text="Scanning…")
+        self.btn_update.configure(state="disabled")
+        self.status_var.set(f"Rescanning {self.info.repo}…")
+        repo = self.info.repo
+        cur_ver = self.info.current_version
+        use_repo = self.info.update_mode == "repo_sync" and not getattr(sys, "frozen", False)
+
+        def _worker() -> None:
+            try:
+                if use_repo:
+                    fresh = check_for_repo_updates(repo, use_cache=False)
+                else:
+                    fresh = check_for_updates(repo, current_version=cur_ver, use_cache=False)
+                if not self._closed:
+                    self._ui_queue.put(("rescan_ok", fresh))
+            except Exception as exc:
+                if not self._closed:
+                    self._ui_queue.put(("rescan_err", exc))
+
+        threading.Thread(target=_worker, daemon=True, name="UpdateRescan").start()
 
     def destroy(self) -> None:
         self._closed = True
@@ -348,6 +494,15 @@ class UpdateDialog(tk.Toplevel):
                     self._finish_apply(payload)
                 elif kind == "fail":
                     self._on_fail(payload)
+                elif kind == "rescan_ok":
+                    self._rescanning = False
+                    self._btn_rescan.configure(state="normal", text="Rescan")
+                    self._render_info(payload)
+                elif kind == "rescan_err":
+                    self._rescanning = False
+                    self._btn_rescan.configure(state="normal", text="Rescan")
+                    self.btn_update.configure(state="normal" if self.info.has_update else "disabled")
+                    self.status_var.set(f"Rescan failed: {payload}")
         except queue.Empty:
             pass
         if not self._closed:
@@ -358,15 +513,52 @@ class UpdateDialog(tk.Toplevel):
             self._cancel_event.set()
         self.destroy()
 
+    def _confirm_before_update(self) -> bool:
+        """Ask for explicit second confirmation before downloading/modifying any files."""
+        if self.info.update_mode == "repo_sync":
+            lines = [
+                f"Apply these changes from {self.info.repo} ({self.info.latest_version})?",
+                "",
+                f"  + {len(self.info.added_files)} file(s) will be added",
+                f"  ~ {len(self.info.changed_files)} file(s) will be overwritten",
+                f"  - {len(self.info.removed_files)} obsolete file(s) will be removed",
+                "",
+                "Your data/, downloads/, .venv/, shortcuts, and personal files will NOT be touched.",
+                "",
+                "Download, apply changes, and restart now?",
+            ]
+        else:
+            lines = [
+                f"Install version v{self.info.latest_version} (current v{self.info.current_version})?",
+                "",
+                "Your settings and downloaded files will NOT be touched.",
+                "",
+                "Download, install, and restart now?",
+            ]
+        return bool(
+            messagebox.askyesno(
+                "Confirm Update?",
+                "\n".join(lines),
+                default="no",
+                parent=self,
+            )
+        )
+
     def _start_update(self) -> None:
+        if not self.info.has_update:
+            return
         if not self.info.asset_url:
             webbrowser.open(self.info.release_url)
             self.destroy()
             return
-        if self._working:
+        if self._working or self._rescanning:
+            return
+        if not self._confirm_before_update():
+            self.status_var.set("Update cancelled — no files were changed.")
             return
         self._working = True
         self.btn_update.configure(state="disabled")
+        self._btn_rescan.configure(state="disabled")
         self.btn_later.configure(text="Cancel")
 
         def _worker() -> None:
@@ -399,13 +591,14 @@ class UpdateDialog(tk.Toplevel):
         self._working = False
         self.status_var.set("Ready! Restarting to apply update…")
         self.destroy()
-        self._on_apply(staged, self.info.latest_version)
+        self._on_apply(staged, self.info.latest_version, self.info.commit_sha)
 
     def _on_fail(self, exc: Exception) -> None:
         self._working = False
         if self._cancel_event.is_set() or not self.winfo_exists():
             return
         self.btn_update.configure(state="normal")
+        self._btn_rescan.configure(state="normal")
         self.btn_later.configure(text="Close")
         self.status_var.set("Update failed — your current version was not changed.")
         messagebox.showerror("Update Failed", str(exc), parent=self)
@@ -468,6 +661,7 @@ class SettingsDialog(tk.Toplevel):
             "api_key": tk.StringVar(value=settings.api_key),
             "github_repo": tk.StringVar(value=settings.github_repo or get_release_info()[1]),
             "auto_check_updates": tk.BooleanVar(value=settings.auto_check_updates),
+            "update_check_interval_min": tk.StringVar(value=str(settings.update_check_interval_min)),
             "auto_update_shortcuts": tk.BooleanVar(value=settings.auto_update_shortcuts),
             "auto_resume_on_launch": tk.BooleanVar(value=settings.auto_resume_on_launch),
             "auto_resume_on_reconnect": tk.BooleanVar(value=settings.auto_resume_on_reconnect),
@@ -478,6 +672,7 @@ class SettingsDialog(tk.Toplevel):
         self._on_check_updates = None
         self._show_key = tk.BooleanVar(value=False)
         self._sc_busy = False
+        self._upd_auto_scanned = False
         self._closed = False
         self._ui_queue: "queue.Queue" = queue.Queue()
         self._ui_poll_after_id: Optional[str] = None
@@ -487,12 +682,15 @@ class SettingsDialog(tk.Toplevel):
         self._local_status = tk.StringVar(value="Project Folder: Checking…")
         self._repo_hint_var = tk.StringVar(value="")
         if available_update and available_update.has_update:
-            initial_upd_msg = (
-                f"✓ New version available: v{available_update.latest_version} "
-                f"(you have v{available_update.current_version})"
-            )
+            if available_update.update_mode == "repo_sync":
+                initial_upd_msg = f"✓ Changes found: {available_update.diff_summary} ({available_update.latest_version})"
+            else:
+                initial_upd_msg = (
+                    f"✓ New version available: v{available_update.latest_version} "
+                    f"(you have v{available_update.current_version})"
+                )
         else:
-            initial_upd_msg = "Click Check Now to look for newer releases on GitHub."
+            initial_upd_msg = "Click Check Now to compare your files against the live GitHub repo."
         self._upd_status_var = tk.StringVar(value=initial_upd_msg)
         self._build_ui()
         self._validate_repo_hint()
@@ -607,10 +805,9 @@ class SettingsDialog(tk.Toplevel):
             sc_frame, text="Remove", style="Small.TButton", command=lambda: self._run_sc_action("desktop_rm")
         )
 
-        menu_label = "Start Menu" if sys.platform == "win32" else "App List"
         ttk.Label(sc_frame, textvariable=self._start_status).grid(row=1, column=0, sticky="w", pady=4)
         self._btn_start_sc = ttk.Button(
-            sc_frame, text=f"Add", style="Secondary.TButton", command=lambda: self._run_sc_action("menu_add")
+            sc_frame, text="Add", style="Secondary.TButton", command=lambda: self._run_sc_action("menu_add")
         )
         self._btn_start_sc.grid(row=1, column=1, sticky="e", padx=(8, 0), pady=4)
         self._btn_start_sc_rm = ttk.Button(
@@ -675,7 +872,15 @@ class SettingsDialog(tk.Toplevel):
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w")
         self._upd_status_lbl = ttk.Label(ver_box, textvariable=self._upd_status_var, style="Muted.TLabel")
-        self._upd_status_lbl.pack(anchor="w", pady=(4, 8))
+        self._upd_status_lbl.pack(anchor="w", pady=(4, 4))
+        self._upd_badge_row = tk.Frame(ver_box, bg=self.palette.bg_card)
+        self._upd_badge_row.pack(fill="x", pady=(0, 8))
+        dc = _diff_colors(self.palette)
+        self._upd_lbl_add = tk.Label(self._upd_badge_row, bg=dc["add_bg"], fg=dc["add_fg"], font=("Segoe UI", 9, "bold"), padx=7, pady=2)
+        self._upd_lbl_chg = tk.Label(self._upd_badge_row, bg=dc["chg_bg"], fg=dc["chg_fg"], font=("Segoe UI", 9, "bold"), padx=7, pady=2)
+        self._upd_lbl_rem = tk.Label(self._upd_badge_row, bg=dc["rem_bg"], fg=dc["rem_fg"], font=("Segoe UI", 9, "bold"), padx=7, pady=2)
+        self._paint_upd_badges(self._pending_update_info)
+
         upd_btns = ttk.Frame(ver_box, style="Card.TFrame")
         upd_btns.pack(fill="x")
         self._btn_check_upd = ttk.Button(
@@ -683,7 +888,7 @@ class SettingsDialog(tk.Toplevel):
         )
         self._btn_check_upd.pack(side="left")
         self._btn_install_upd = ttk.Button(
-            upd_btns, text="View & Install Update", style="Secondary.TButton", command=self._open_found_update
+            upd_btns, text="View Changes & Sync", style="Secondary.TButton", command=self._open_found_update
         )
         if self._pending_update_info and self._pending_update_info.has_update:
             self._btn_install_upd.pack(side="left", padx=(8, 0))
@@ -700,14 +905,25 @@ class SettingsDialog(tk.Toplevel):
         )
         ttk.Checkbutton(
             repo_box,
-            text="Check for updates automatically when the app opens",
+            text="Auto-check repo for changes on launch and periodically",
             variable=self._vars["auto_check_updates"],
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
+        interval_row = ttk.Frame(repo_box, style="Card.TFrame")
+        interval_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(3, 4))
+        ttk.Label(interval_row, text="Check interval (minutes):").pack(side="left", padx=(0, 8))
+        ttk.Combobox(
+            interval_row,
+            textvariable=self._vars["update_check_interval_min"],
+            values=["5", "10", "15", "30", "60", "180", "360"],
+            width=7,
+            state="readonly",
+        ).pack(side="left")
         ttk.Label(
             repo_box,
-            text="Updates verify SHA-256 checksums and preserve data/, downloads/, and personal files.",
+            text="Compares files & folders directly with GitHub and shows + / ~ / - changes before confirming.\n"
+                 "Keeps data/, downloads/, .venv/, .git/, shortcuts, and personal files untouched.",
             style="Muted.TLabel",
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         # --- Tab 4: Advanced ---
         adv = ttk.Frame(tabs, style="Card.TFrame", padding=16)
@@ -767,10 +983,7 @@ class SettingsDialog(tk.Toplevel):
         ).pack(anchor="w")
         ttk.Label(
             hw_box,
-            text=(
-                "Verbatim HTTPS downloads are network/disk-bound. Hashing uses native OpenSSL C "
-                "(auto SHA-NI / ARMv8 Crypto / Apple Silicon); GPU/quantum are not needed."
-            ),
+            text=hw.note,
             style="Muted.TLabel",
             wraplength=500,
         ).pack(anchor="w", pady=(3, 0))
@@ -808,8 +1021,26 @@ class SettingsDialog(tk.Toplevel):
         try:
             if self._tabs.index("current") == 2:
                 self._mark_update_seen()
+                if not self._upd_auto_scanned:
+                    self._upd_auto_scanned = True
+                    self._check_updates_now()
         except tk.TclError:
             pass
+
+    def _paint_upd_badges(self, info: Optional[UpdateInfo]) -> None:
+        for lbl in (self._upd_lbl_add, self._upd_lbl_chg, self._upd_lbl_rem):
+            lbl.pack_forget()
+        if not info or not info.has_update or info.update_mode != "repo_sync":
+            return
+        if info.added_files:
+            self._upd_lbl_add.configure(text=f"+ {len(info.added_files)} added")
+            self._upd_lbl_add.pack(side="left", padx=(0, 6))
+        if info.changed_files:
+            self._upd_lbl_chg.configure(text=f"~ {len(info.changed_files)} changed")
+            self._upd_lbl_chg.pack(side="left", padx=(0, 6))
+        if info.removed_files:
+            self._upd_lbl_rem.configure(text=f"- {len(info.removed_files)} removed")
+            self._upd_lbl_rem.pack(side="left", padx=(0, 6))
 
     def _mark_update_seen(self) -> None:
         if not self._update_unread:
@@ -981,7 +1212,10 @@ class SettingsDialog(tk.Toplevel):
 
         def _bg() -> None:
             try:
-                info = check_for_updates(repo, use_cache=False)
+                if getattr(sys, "frozen", False):
+                    info = check_for_updates(repo, use_cache=False)
+                else:
+                    info = check_for_repo_updates(repo, use_cache=False)
                 if not self._closed:
                     self._ui_queue.put(("update_check", (info, None)))
             except UpdateError as exc:
@@ -996,23 +1230,33 @@ class SettingsDialog(tk.Toplevel):
         self._btn_check_upd.configure(state="normal", text="Check Now")
         if err is not None:
             self._upd_status_var.set(str(err))
+            self._paint_upd_badges(None)
             return
+        self._paint_upd_badges(info)
         if info and info.has_update:
             self._pending_update_info = info
-            self._upd_status_var.set(f"✓ New version available: v{info.latest_version} (you have v{info.current_version})")
+            if info.update_mode == "repo_sync":
+                self._upd_status_var.set(f"✓ Updates found: {info.diff_summary} ({info.latest_version})")
+                self._btn_install_upd.configure(text="View Changes & Sync")
+            else:
+                self._upd_status_var.set(f"✓ New version available: v{info.latest_version} (you have v{info.current_version})")
+                self._btn_install_upd.configure(text="View & Install Update")
             self._btn_install_upd.pack(side="left", padx=(8, 0))
         elif info:
             self._pending_update_info = None
-            self._upd_status_var.set(f"✓ You are up to date (v{info.current_version}).")
+            if info.update_mode == "repo_sync":
+                self._upd_status_var.set(f"✓ Up to date with {info.repo} ({info.latest_version}).")
+            else:
+                self._upd_status_var.set(f"✓ You are up to date (v{info.current_version}).")
 
     def _open_found_update(self) -> None:
         self._mark_update_seen()
         if self._pending_update_info is not None:
             UpdateDialog(self, self._pending_update_info, self.palette, self._on_apply_from_dialog)
 
-    def _on_apply_from_dialog(self, staged, new_version: str) -> None:
+    def _on_apply_from_dialog(self, staged, new_version: str, commit_sha: str = "") -> None:
         if self._on_check_updates:
-            self._on_check_updates(staged, new_version)
+            self._on_check_updates(staged, new_version, commit_sha)
             self.destroy()
 
     def _on_save(self) -> None:
@@ -1048,6 +1292,7 @@ class SettingsDialog(tk.Toplevel):
                 api_key=str(self._vars["api_key"].get()).strip(),
                 github_repo=normalize_repo_slug(str(self._vars["github_repo"].get())),
                 auto_check_updates=bool(self._vars["auto_check_updates"].get()),
+                update_check_interval_min=int(self._vars["update_check_interval_min"].get()),
                 auto_update_shortcuts=bool(self._vars["auto_update_shortcuts"].get()),
                 auto_resume_on_launch=bool(self._vars["auto_resume_on_launch"].get()),
                 auto_resume_on_reconnect=bool(self._vars["auto_resume_on_reconnect"].get()),
@@ -1137,6 +1382,8 @@ class GdriveDownloaderApp:
         self._net_retry_after_id: Optional[str] = None
         self._net_retry_gen = 0
         self._auto_resume_after_id: Optional[str] = None
+        self._upd_interval_after_id: Optional[str] = None
+        self._upd_check_busy = False
         self._net_probe_fn = self._default_net_probe
 
         self._configure_window()
@@ -1159,6 +1406,7 @@ class GdriveDownloaderApp:
         self._poll_events()
         self._poll_system_theme()
         self._maybe_auto_check_updates()
+        self._schedule_periodic_update_check()
         self.root.after(60, lambda: apply_windows_titlebar_theme(self.root, self.palette.is_dark))
         # Ultra-light post-launch + periodic/focus shortcut monitor (~0.08 ms stat tick, zero COM spam).
         self.root.after(450, lambda: self._check_shortcuts_tick(initial=True))
@@ -2994,6 +3242,7 @@ class GdriveDownloaderApp:
             self._apply_theme(resolve_palette(self.settings.theme_mode))
             self._refresh_tree()
             self._persist_settings()
+            self._schedule_periodic_update_check()
             self.toast.show("✓ Settings saved")
         elif self.settings.theme_mode != prev_mode:
             self.settings.theme_mode = prev_mode
@@ -3038,33 +3287,77 @@ class GdriveDownloaderApp:
         except tk.TclError:
             return False
 
-    def _maybe_auto_check_updates(self) -> None:
-        """Check once at app launch and pop up our in-app UpdateDialog (never an OS notification)."""
-        if not self.settings.auto_check_updates:
+    def _cancel_periodic_update_check(self) -> None:
+        if self._upd_interval_after_id:
+            try:
+                self.root.after_cancel(self._upd_interval_after_id)
+            except tk.TclError:
+                pass
+            self._upd_interval_after_id = None
+
+    def _schedule_periodic_update_check(self) -> None:
+        self._cancel_periodic_update_check()
+        if self._closing or not self.settings.auto_check_updates:
+            return
+        interval_ms = max(5, int(self.settings.update_check_interval_min)) * 60_000
+        self._upd_interval_after_id = self.root.after(interval_ms, self._on_periodic_update_tick)
+
+    def _on_periodic_update_tick(self) -> None:
+        self._upd_interval_after_id = None
+        if self._closing or not self.settings.auto_check_updates:
+            return
+        if not self._upd_check_busy:
+            self._maybe_auto_check_updates(from_interval=True)
+        self._schedule_periodic_update_check()
+
+    def _maybe_auto_check_updates(self, *, from_interval: bool = False) -> None:
+        """Check at launch (shows popup once) and silently on intervals (lights up unread dot)."""
+        if not self.settings.auto_check_updates or self._upd_check_busy:
             return
         repo = self._effective_repo()
         if not repo:
             return
+        self._upd_check_busy = True
 
         def _bg() -> None:
+            info = None
             try:
-                info = check_for_updates(
-                    repo, current_version=self._app_version, timeout_s=8, use_cache=True
-                )
-                if info.has_update and not self._closing:
-                    self.event_queue.put(EngineEvent(type="launch_update_found", payload={"info": info}))
+                if getattr(sys, "frozen", False):
+                    info = check_for_updates(
+                        repo,
+                        current_version=self._app_version,
+                        timeout_s=8,
+                        use_cache=not from_interval,
+                    )
+                else:
+                    info = check_for_repo_updates(
+                        repo,
+                        timeout_s=8,
+                        use_cache=not from_interval,
+                    )
             except Exception:
-                pass
+                info = None
+            if not self._closing:
+                self.event_queue.put(
+                    EngineEvent(
+                        type="launch_update_found",
+                        payload={"info": info, "from_interval": from_interval},
+                    )
+                )
 
-        threading.Thread(target=_bg, daemon=True, name="LaunchUpdateCheck").start()
+        threading.Thread(target=_bg, daemon=True, name="AutoUpdateCheck").start()
 
-    def _on_launch_update_found(self, info: UpdateInfo) -> None:
-        if self._closing or not self.root.winfo_exists():
+    def _on_launch_update_found(self, info: Optional[UpdateInfo], *, from_interval: bool = False) -> None:
+        self._upd_check_busy = False
+        if self._closing or not self.root.winfo_exists() or info is None:
             return
-        self._set_update_unread(info)
-        if not self._launch_update_popup_shown:
-            self._launch_update_popup_pending = True
-            self._maybe_show_launch_update_popup()
+        if info.has_update:
+            self._set_update_unread(info)
+            if not from_interval and not self._launch_update_popup_shown:
+                self._launch_update_popup_pending = True
+                self._maybe_show_launch_update_popup()
+        elif from_interval:
+            self._clear_update_unread()
 
     def _maybe_show_launch_update_popup(self) -> None:
         if (
@@ -3094,7 +3387,10 @@ class GdriveDownloaderApp:
 
         def _bg() -> None:
             try:
-                info = check_for_updates(repo, current_version=self._app_version, use_cache=False)
+                if getattr(sys, "frozen", False):
+                    info = check_for_updates(repo, current_version=self._app_version, use_cache=False)
+                else:
+                    info = check_for_repo_updates(repo, use_cache=False)
                 if not self._closing:
                     self.event_queue.put(
                         EngineEvent(type="manual_update_result", payload={"info": info, "error": None})
@@ -3113,9 +3409,12 @@ class GdriveDownloaderApp:
             UpdateDialog(self.root, info, self.palette, self._apply_staged_update)
         else:
             self._clear_update_unread()
-            self.toast.show(f"✓ Up to date (v{info.current_version})")
+            if info.update_mode == "repo_sync":
+                self.toast.show(f"✓ Up to date with {info.repo} ({info.latest_version})")
+            else:
+                self.toast.show(f"✓ Up to date (v{info.current_version})")
 
-    def _apply_staged_update(self, staged_dir, new_version: str) -> None:
+    def _apply_staged_update(self, staged_dir, new_version: str, commit_sha: str = "") -> None:
         self._clear_update_unread()
         if self.engine.is_running:
             ok = messagebox.askyesno(
@@ -3130,22 +3429,13 @@ class GdriveDownloaderApp:
             self.engine.wait(timeout=4.0)
         self._persist_settings()
         try:
-            launch_detached_updater(staged_dir, new_version=new_version)
+            launch_detached_updater(staged_dir, new_version=new_version, commit_sha=commit_sha)
         except Exception as exc:
             messagebox.showerror("Update Error", f"Could not launch updater:\n{exc}", parent=self.root)
             return
         self.root.destroy()
 
     # --- Download controls ---
-
-    def _has_unfinished_items(self, summary: dict[str, int]) -> bool:
-        return bool(
-            summary.get("pending", 0)
-            + summary.get("paused", 0)
-            + summary.get("downloading", 0)
-            + summary.get("failed", 0)
-            + summary.get("quota_exceeded", 0)
-        )
 
     def _on_primary_click(self) -> None:
         if self.engine.is_running:
@@ -3487,9 +3777,10 @@ class GdriveDownloaderApp:
         elif etype == "shortcuts_created":
             self._on_shortcuts_created(p.get("created", []), p.get("errors", []))
         elif etype == "launch_update_found":
-            info = p.get("info")
-            if info is not None:
-                self._on_launch_update_found(info)
+            self._on_launch_update_found(
+                p.get("info"),
+                from_interval=bool(p.get("from_interval", False)),
+            )
         elif etype == "manual_update_result":
             err_msg = p.get("error")
             info = p.get("info")
@@ -3897,6 +4188,7 @@ class GdriveDownloaderApp:
         self._closing = True
         self._cancel_access_check()
         self._cancel_net_retry()
+        self._cancel_periodic_update_check()
         if self._auto_resume_after_id:
             try:
                 self.root.after_cancel(self._auto_resume_after_id)

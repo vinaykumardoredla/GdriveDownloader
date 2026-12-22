@@ -115,7 +115,7 @@ def _write_helper_scripts(app_out_dir: Path) -> None:
         "Portable mode enabled: settings are stored in ./data/\n", encoding="utf-8"
     )
     if sys.platform == "win32":
-        # Windows shortcuts are built directly into the app (Settings -> App Shortcuts)
+        # Windows shortcuts are built directly into the app (Settings -> Shortcuts)
         # using in-process COM so users never see a black cmd.exe window flash.
         pass
     elif sys.platform == "darwin":
@@ -205,6 +205,8 @@ def main() -> None:
         "--distpath",
         str(DIST_DIR),
     ]
+    if sys.platform == "darwin" and ICON_ICNS.exists():
+        app_cmd.extend(["--add-data", f"{ICON_ICNS}{sep}assets"])
     if sys.platform == "win32":
         app_cmd.extend(["--hidden-import", "win32com.client"])
     for mod in EXCLUDES:

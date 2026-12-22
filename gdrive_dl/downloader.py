@@ -78,7 +78,6 @@ LogCallback = Callable[[str, str], None]
 _MAX_HTML_INSPECT_BYTES = 512 * 1024
 _CHECKPOINT_INTERVAL_S = 1.0
 _CHECKPOINT_INTERVAL_BYTES = 2 * 1024 * 1024
-_FILE_HASH_CHUNK = 1024 * 1024
 
 
 def compute_file_md5(path: str) -> str:

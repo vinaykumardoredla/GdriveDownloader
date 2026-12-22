@@ -261,6 +261,146 @@ class TestUpdater(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_repo_tree_diff_zipball_verify_and_sync(self):
+        from gdrive_dl.updater import (
+            UpdateInfo,
+            check_for_repo_updates,
+            clear_update_cache,
+            compute_git_blob_sha1_bytes,
+            download_and_verify_update,
+            sync_folder_update,
+            write_folder_manifest,
+        )
+
+        remote_files = {
+            "main.py": b"print('v2')\nline2\n",
+            "README.md": b"# Updated README\n",
+            "gdrive_dl/new_feature.py": b"def hello():\n    return 1\n",
+            "data/should_be_ignored.json": b'{"bad": true}',
+        }
+        commit_sha = "abcdef1234567890abcdef1234567890abcdef12"
+        tree_sha = "1111111111111111111111111111111111111111"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "app"
+            app_dir.mkdir()
+            # Local main.py has CRLF matching remote LF -> must NOT flag as changed!
+            (app_dir / "main.py").write_bytes(b"print('v2')\r\nline2\r\n")
+            (app_dir / "README.md").write_bytes(b"# Old README\n")
+            (app_dir / "obsolete").mkdir()
+            (app_dir / "obsolete" / "old.py").write_bytes(b"# remove me\n")
+            (app_dir / "data").mkdir()
+            (app_dir / "data" / "settings.json").write_bytes(b'{"keep": true}')
+            (app_dir / "App.lnk").write_bytes(b"shortcut")
+            write_folder_manifest(app_dir, "1.0.0")
+            # User adds a personal file after install -> must NOT be tracked or removed!
+            (app_dir / "my_notes.txt").write_bytes(b"personal")
+
+            # Build GitHub-style zipball wrapped in single top directory.
+            zip_path = Path(tmp) / "repo.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                for rel, data in remote_files.items():
+                    zf.writestr(f"alice-GdriveDownloader-{commit_sha[:7]}/{rel}", data)
+            zip_bytes = zip_path.read_bytes()
+
+            tree_entries = [
+                {
+                    "path": rel,
+                    "type": "blob",
+                    "sha": compute_git_blob_sha1_bytes(data),
+                }
+                for rel, data in remote_files.items()
+            ]
+
+            class RepoHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def _json(self, obj: dict):
+                    body = json.dumps(obj).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    if self.path == "/repos/vinaykumardoredla/GdriveDownloader/branches/main":
+                        self._json({
+                            "name": "main",
+                            "commit": {
+                                "sha": commit_sha,
+                                "commit": {
+                                    "message": "Update README & add new feature",
+                                    "committer": {"date": "2026-12-22T09:00:00Z"},
+                                    "tree": {"sha": tree_sha},
+                                },
+                            },
+                        })
+                        return
+                    if self.path == f"/repos/vinaykumardoredla/GdriveDownloader/git/trees/{tree_sha}?recursive=1":
+                        self._json({"tree": tree_entries})
+                        return
+                    if self.path == f"/repos/vinaykumardoredla/GdriveDownloader/zipball/{commit_sha}":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Length", str(len(zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(zip_bytes)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), RepoHandler)
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            clear_update_cache()
+            try:
+                info = check_for_repo_updates(
+                    "https://github.com/vinaykumardoredla/GdriveDownloader",
+                    target_dir=app_dir,
+                    api_base_url=base,
+                )
+                self.assertTrue(info.has_update)
+                self.assertEqual(info.update_mode, "repo_sync")
+                self.assertEqual(list(info.added_files), ["gdrive_dl/new_feature.py"])
+                self.assertEqual(list(info.changed_files), ["README.md"])
+                self.assertEqual(list(info.removed_files), ["obsolete/old.py"])
+                self.assertNotIn("main.py", info.changed_files)
+
+                # Tampered blob SHA-1 aborts and cleans staging directory.
+                bad_stage = Path(tmp) / "bad_stage"
+                bad_info = UpdateInfo(**{**info.__dict__, "remote_tree_shas": {**info.remote_tree_shas, "README.md": "0" * 40}})
+                with self.assertRaises(UpdateError):
+                    download_and_verify_update(bad_info, staging_root=bad_stage)
+                self.assertFalse(bad_stage.exists())
+
+                # Valid download + verify + sync.
+                staged = download_and_verify_update(info, staging_root=Path(tmp) / "stage")
+                self.assertFalse((staged / "data" / "should_be_ignored.json").exists())
+                res = sync_folder_update(staged, app_dir, new_version=info.latest_version, commit_sha=info.commit_sha)
+                self.assertEqual(res["added"], ["gdrive_dl/new_feature.py"])
+                self.assertEqual(res["removed"], ["obsolete/old.py"])
+                self.assertIn("README.md", res["overwritten"])
+                self.assertFalse((app_dir / "obsolete").exists())
+                self.assertEqual((app_dir / "README.md").read_bytes(), b"# Updated README\n")
+                self.assertEqual((app_dir / "data" / "settings.json").read_bytes(), b'{"keep": true}')
+                self.assertEqual((app_dir / "my_notes.txt").read_bytes(), b"personal")
+                self.assertEqual((app_dir / "App.lnk").read_bytes(), b"shortcut")
+
+                # Second check after sync reports completely up to date!
+                info2 = check_for_repo_updates(
+                    "vinaykumardoredla/GdriveDownloader",
+                    target_dir=app_dir,
+                    api_base_url=base,
+                    use_cache=False,
+                )
+                self.assertFalse(info2.has_update)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,9 +14,7 @@ import shutil
 import sys
 import tempfile
 import threading
-import time
-from typing import Callable, Optional
-import zlib
+from typing import Optional
 
 from .path_utils import format_bytes, strip_fs_prefix, to_fs_path
 
@@ -30,17 +28,15 @@ _STORAGE_PROBE_BYTES = 4096
 
 @dataclass(frozen=True)
 class HardwareProfile:
-    """Detected CPU/OS/accelerator capabilities for cross-platform tuning."""
+    """Detected CPU/OS capabilities for cross-platform hashing and I/O tuning."""
 
     arch: str
-    os_name: str
     platform_label: str
     cpu_cores: int
     verify_workers: int
     io_buffer_bytes: int
     hash_backend: str
     optional_accelerators: tuple[str, ...]
-    gpu_libraries: tuple[str, ...]
     note: str
 
 
@@ -51,7 +47,6 @@ class StorageHealth:
     ok: bool
     dest_dir: str
     free_bytes: int
-    total_bytes: int
     fs_type: str
     writable: bool
     roundtrip_verified: bool
@@ -102,24 +97,19 @@ def detect_hardware_profile() -> HardwareProfile:
     io_buffer_bytes = 4 * 1024 * 1024 if cores >= 4 else 1 * 1024 * 1024
 
     opt_accels = tuple(name for name in ("xxhash", "blake3") if _module_available(name))
-    gpu_libs = tuple(name for name in ("torch", "cupy", "pyopencl", "numba") if _module_available(name))
 
-    # Honest, practical note about download vs compute hardware.
     note = (
-        "Verbatim byte-copy downloads are network/disk-bound; hashing uses native OpenSSL C "
-        "(auto-accelerated on x86_64 SHA-NI, ARMv8 Crypto, and Apple Silicon). "
-        "GPU/quantum hardware cannot accelerate HTTPS file transfers or arbitrary file MD5/SHA-256."
+        "Downloads are network/disk-bound. Hashing uses native OpenSSL C "
+        "(auto-accelerated with SHA-NI on x86_64, ARMv8 Crypto, and Apple Silicon)."
     )
     return HardwareProfile(
         arch=arch,
-        os_name=os_name,
         platform_label=platform_label,
         cpu_cores=cores,
         verify_workers=verify_workers,
         io_buffer_bytes=io_buffer_bytes,
         hash_backend=hash_backend,
         optional_accelerators=opt_accels,
-        gpu_libraries=gpu_libs,
         note=note,
     )
 
@@ -199,7 +189,6 @@ def check_storage_health(
             ok=False,
             dest_dir=abs_dest,
             free_bytes=0,
-            total_bytes=0,
             fs_type="unknown",
             writable=False,
             roundtrip_verified=False,
@@ -210,13 +199,11 @@ def check_storage_health(
     try:
         usage = shutil.disk_usage(strip_fs_prefix(abs_dest))
         free_bytes = usage.free
-        total_bytes = usage.total
     except OSError as exc:
         return StorageHealth(
             ok=False,
             dest_dir=abs_dest,
             free_bytes=0,
-            total_bytes=0,
             fs_type="unknown",
             writable=False,
             roundtrip_verified=False,
@@ -241,7 +228,6 @@ def check_storage_health(
             ok=False,
             dest_dir=abs_dest,
             free_bytes=free_bytes,
-            total_bytes=total_bytes,
             fs_type=fs_type,
             writable=False,
             roundtrip_verified=False,
@@ -308,7 +294,6 @@ def check_storage_health(
         ok=True,
         dest_dir=abs_dest,
         free_bytes=free_bytes,
-        total_bytes=total_bytes,
         fs_type=fs_type,
         writable=writable,
         roundtrip_verified=roundtrip_ok,
@@ -390,10 +375,6 @@ class BlockHashTracker:
                 self._cur_hasher = hashlib.sha256()
                 self._cur_bytes = 0
 
-    @property
-    def completed_bytes(self) -> int:
-        return len(self.completed_hashes) * self.block_size
-
     def to_json(self) -> str:
         return json.dumps({"bs": self.block_size, "h": self.completed_hashes}, separators=(",", ":"))
 
@@ -454,24 +435,3 @@ def verify_partial_blocks(
             if remaining != 0 or h.hexdigest() != expected_hex.lower():
                 bad_indices.append(idx)
     return bad_indices
-
-
-def quick_crc32_file(path: str) -> int:
-    """Fast hardware-assisted CRC32 helper (available on all platforms via zlib)."""
-    crc = 0
-    with open(to_fs_path(path), "rb", buffering=0) as fh:
-        while True:
-            chunk = fh.read(_DEFAULT_IO_CHUNK)
-            if not chunk:
-                break
-            crc = zlib.crc32(chunk, crc)
-    return crc & 0xFFFFFFFF
-
-
-def benchmark_local_hashing(sample_bytes: int = 16 * 1024 * 1024) -> float:
-    """Measure local SHA-256 throughput in MB/s on a tiny in-memory buffer (never touches disk)."""
-    buf = b"\xA5" * sample_bytes
-    t0 = time.perf_counter()
-    hashlib.sha256(buf).digest()
-    dt = max(1e-6, time.perf_counter() - t0)
-    return (sample_bytes / (1024 * 1024)) / dt

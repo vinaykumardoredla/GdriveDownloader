@@ -31,9 +31,9 @@ from .app_info import (
     normalize_repo_slug,
 )
 
-PROTECTED_TOP_DIRS = {"data", "downloads"}
+PROTECTED_TOP_DIRS = {"data", "downloads", ".git", ".venv", "venv", "__pycache__", "build", "dist"}
 PROTECTED_FILES = {PORTABLE_FLAG_NAME, "user_config.json"}
-PROTECTED_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".gdrive_part")
+PROTECTED_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".gdrive_part", ".lnk", ".desktop", ".pyc", ".pyo")
 
 _VER_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?")
 _UPDATE_CACHE: dict[tuple[str, str, str], tuple[float, UpdateInfo]] = {}
@@ -62,6 +62,240 @@ class UpdateInfo:
     asset_url: str = ""
     asset_size: int = 0
     expected_sha256: str = ""
+    update_mode: str = "release"  # "release" | "repo_sync"
+    branch: str = ""
+    commit_sha: str = ""
+    added_files: tuple[str, ...] = ()
+    changed_files: tuple[str, ...] = ()
+    removed_files: tuple[str, ...] = ()
+    remote_tree_shas: dict[str, str] | None = None
+
+    @property
+    def diff_summary(self) -> str:
+        parts: list[str] = []
+        if self.added_files:
+            parts.append(f"+{len(self.added_files)} added")
+        if self.changed_files:
+            parts.append(f"~{len(self.changed_files)} changed")
+        if self.removed_files:
+            parts.append(f"-{len(self.removed_files)} removed")
+        return "  •  ".join(parts) if parts else "Up to date"
+
+
+def compute_git_blob_sha1_bytes(data: bytes) -> str:
+    header = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(header + data).hexdigest().lower()
+
+
+def local_file_matches_git_blob(path: Path, expected_sha1: str) -> bool:
+    """Compare a local file against a Git blob SHA-1, tolerating Windows CRLF vs LF text endings."""
+    target = (expected_sha1 or "").strip().lower()
+    if not target or not path.is_file():
+        return False
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if compute_git_blob_sha1_bytes(raw) == target:
+        return True
+    # Windows checkouts often store CRLF for text files while Git blob hashes use LF.
+    if b"\r\n" in raw and b"\x00" not in raw[:8192]:
+        lf_bytes = raw.replace(b"\r\n", b"\n")
+        if compute_git_blob_sha1_bytes(lf_bytes) == target:
+            return True
+    return False
+
+
+def _format_repo_diff_notes(
+    commit_msg: str,
+    commit_date: str,
+    added: list[str],
+    changed: list[str],
+    removed: list[str],
+) -> str:
+    lines: list[str] = []
+    if commit_msg:
+        lines.append(commit_msg.strip().splitlines()[0])
+    if commit_date:
+        lines.append(f"Last updated: {commit_date[:10]}")
+    if lines:
+        lines.append("")
+    if added:
+        lines.append(f"Added ({len(added)}):")
+        for f in added[:15]:
+            lines.append(f"  + {f}")
+        if len(added) > 15:
+            lines.append(f"  … and {len(added) - 15} more")
+    if changed:
+        lines.append(f"Changed / Overwrite ({len(changed)}):")
+        for f in changed[:15]:
+            lines.append(f"  ~ {f}")
+        if len(changed) > 15:
+            lines.append(f"  … and {len(changed) - 15} more")
+    if removed:
+        lines.append(f"Removed ({len(removed)}):")
+        for f in removed[:15]:
+            lines.append(f"  - {f}")
+        if len(removed) > 15:
+            lines.append(f"  … and {len(removed) - 15} more")
+    return "\n".join(lines).strip()
+
+
+def check_for_repo_updates(
+    repo_slug: str = "",
+    *,
+    target_dir: Optional[Path] = None,
+    branch: str = "",
+    timeout_s: int = 15,
+    api_base_url: str = "https://api.github.com",
+    session: Optional[requests.Session] = None,
+    use_cache: bool = False,
+) -> UpdateInfo:
+    """Compare local project folder directly against the live GitHub repository tree.
+
+    Detects added, changed/overwritten, and removed files (tracked via `.app_manifest.json`)
+    without needing Git installed locally or GitHub Releases/tags.
+    """
+    bundled_ver, bundled_repo = get_release_info()
+    repo = normalize_repo_slug(repo_slug) or bundled_repo
+    if not repo:
+        raise UpdateError(
+            "No GitHub repository is configured yet. "
+            "Open Settings → Updates and enter 'owner/repo'."
+        )
+    app_root = Path(target_dir or get_portable_root()).resolve()
+    api_root = api_base_url.rstrip("/")
+
+    cache_key = (f"repo:{repo.lower()}:{branch.lower()}", str(app_root), api_root)
+    if use_cache:
+        with _UPDATE_CACHE_LOCK:
+            hit = _UPDATE_CACHE.get(cache_key)
+            if hit and (time.monotonic() - hit[0]) < _UPDATE_CACHE_TTL_S:
+                return hit[1]
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"GdriveDownloader/{bundled_ver}",
+    }
+
+    def _get_json(http: requests.Session, url: str) -> dict:
+        try:
+            resp = http.get(url, headers=headers, timeout=timeout_s)
+        except requests.RequestException as exc:
+            raise UpdateError(f"Could not reach GitHub to check updates: {exc}") from exc
+        if resp.status_code == 404:
+            raise UpdateError(f"Repository or branch not found on GitHub: '{repo}'.")
+        if resp.status_code == 403:
+            raise UpdateError("GitHub API rate limit reached. Please try again in a few minutes.")
+        if resp.status_code != 200:
+            raise UpdateError(f"GitHub returned HTTP {resp.status_code} while checking updates.")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise UpdateError("Received invalid JSON from GitHub API.") from exc
+        if not isinstance(data, dict):
+            raise UpdateError("Unexpected response format from GitHub API.")
+        return data
+
+    def _perform(http: requests.Session) -> UpdateInfo:
+        chosen_branch = (branch or "").strip() or "main"
+        try:
+            branch_data = _get_json(http, f"{api_root}/repos/{repo}/branches/{chosen_branch}")
+        except UpdateError as exc:
+            if not branch and "not found" in str(exc).lower():
+                repo_meta = _get_json(http, f"{api_root}/repos/{repo}")
+                chosen_branch = str(repo_meta.get("default_branch") or "main").strip()
+                branch_data = _get_json(http, f"{api_root}/repos/{repo}/branches/{chosen_branch}")
+            else:
+                raise
+
+        commit_obj = branch_data.get("commit") or {}
+        commit_sha = str(commit_obj.get("sha") or "").strip()
+        commit_inner = commit_obj.get("commit") or {}
+        commit_msg = str(commit_inner.get("message") or "").strip()
+        commit_date = str((commit_inner.get("committer") or {}).get("date") or "").strip()
+        tree_sha = str((commit_inner.get("tree") or {}).get("sha") or commit_sha).strip()
+        if not commit_sha or not tree_sha:
+            raise UpdateError("Could not read latest commit metadata from GitHub.")
+
+        tree_data = _get_json(http, f"{api_root}/repos/{repo}/git/trees/{tree_sha}?recursive=1")
+        raw_tree = tree_data.get("tree")
+        if not isinstance(raw_tree, list):
+            raise UpdateError("Could not read repository file tree from GitHub.")
+
+        remote_shas: dict[str, str] = {}
+        for entry in raw_tree:
+            if not isinstance(entry, dict) or entry.get("type") != "blob":
+                continue
+            rel = str(entry.get("path") or "").replace("\\", "/").lstrip("./")
+            sha = str(entry.get("sha") or "").strip().lower()
+            if not rel or not sha or rel == MANIFEST_FILENAME or is_protected_rel_path(rel):
+                continue
+            remote_shas[rel] = sha
+
+        # Read previously tracked files so obsolete repo files are removed safely without touching user files.
+        old_files: set[str] = set()
+        manifest_path = app_root / MANIFEST_FILENAME
+        if manifest_path.exists():
+            try:
+                m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(m_data, dict) and isinstance(m_data.get("files"), list):
+                    old_files = {
+                        str(f).replace("\\", "/").lstrip("./")
+                        for f in m_data["files"]
+                        if not is_protected_rel_path(str(f)) and str(f) != MANIFEST_FILENAME
+                    }
+            except (OSError, json.JSONDecodeError):
+                old_files = set()
+
+        added: list[str] = []
+        changed: list[str] = []
+        for rel in sorted(remote_shas):
+            local_path = app_root / rel
+            if not local_path.is_file():
+                added.append(rel)
+            elif not local_file_matches_git_blob(local_path, remote_shas[rel]):
+                changed.append(rel)
+
+        removed = sorted(
+            f for f in old_files if f not in remote_shas and not is_protected_rel_path(f) and (app_root / f).is_file()
+        )
+        has_upd = bool(added or changed or removed)
+        short_sha = commit_sha[:7]
+        notes = (
+            _format_repo_diff_notes(commit_msg, commit_date, added, changed, removed)
+            if has_upd
+            else f"Local files match {repo} ({chosen_branch} @ {short_sha})."
+        )
+        return UpdateInfo(
+            current_version=bundled_ver,
+            latest_version=f"{chosen_branch} @ {short_sha}",
+            has_update=has_upd,
+            repo=repo,
+            release_url=f"https://github.com/{repo}/commit/{commit_sha}",
+            release_notes=notes,
+            asset_name=f"{repo.replace('/', '-')}-{short_sha}.zip",
+            asset_url=f"{api_root}/repos/{repo}/zipball/{commit_sha}",
+            asset_size=0,
+            expected_sha256="",
+            update_mode="repo_sync",
+            branch=chosen_branch,
+            commit_sha=commit_sha,
+            added_files=tuple(added),
+            changed_files=tuple(changed),
+            removed_files=tuple(removed),
+            remote_tree_shas=remote_shas,
+        )
+
+    if session is not None:
+        info = _perform(session)
+    else:
+        with requests.Session() as http:
+            info = _perform(http)
+
+    with _UPDATE_CACHE_LOCK:
+        _UPDATE_CACHE[cache_key] = (time.monotonic(), info)
+    return info
 
 
 def parse_version(raw: str) -> tuple[tuple[int, ...], int, str]:
@@ -341,6 +575,36 @@ def download_and_verify_update(
         raw_extract = work_dir / "extracted"
         safe_extract_archive(archive_path, raw_extract)
         staged_dir = unwrap_single_root_dir(raw_extract)
+
+        if info.update_mode == "repo_sync":
+            if progress_cb:
+                progress_cb(info.asset_size, info.asset_size, "Verifying repository files…")
+            # Remove any protected entries inside staged_dir so user files are never overwritten.
+            for p in list(staged_dir.rglob("*")):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(staged_dir).as_posix()
+                if rel == MANIFEST_FILENAME or is_protected_rel_path(rel):
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                elif info.remote_tree_shas and rel in info.remote_tree_shas:
+                    if not local_file_matches_git_blob(p, info.remote_tree_shas[rel]):
+                        raise UpdateError(
+                            f"Integrity check failed for '{rel}' — downloaded file does not match GitHub blob SHA-1."
+                        )
+                    # Keep Windows batch scripts CRLF and POSIX shell launchers LF.
+                    low_name = p.name.lower()
+                    if sys.platform == "win32" and low_name.endswith((".bat", ".cmd")):
+                        raw = p.read_bytes()
+                        if b"\x00" not in raw[:4096] and b"\n" in raw and b"\r\n" not in raw:
+                            p.write_bytes(raw.replace(b"\n", b"\r\n"))
+                    elif os.name != "nt" and low_name.endswith((".sh", ".command")):
+                        try:
+                            p.chmod(p.stat().st_mode | stat.S_IXUSR)
+                        except OSError:
+                            pass
         return staged_dir
     except Exception:
         # Clean up partial/corrupt/cancelled staging directory so disk stays tidy.
@@ -429,7 +693,10 @@ def is_protected_rel_path(rel_path: str) -> bool:
     first = norm.split("/", 1)[0].lower()
     if first in PROTECTED_TOP_DIRS:
         return True
-    base = norm.rsplit("/", 1)[-1].lower()
+    segs = norm.split("/")
+    if any(seg.lower() in ("__pycache__",) or seg.lower().endswith(".app") for seg in segs):
+        return True
+    base = segs[-1].lower()
     if base in {f.lower() for f in PROTECTED_FILES}:
         return True
     if base.endswith(PROTECTED_SUFFIXES):
@@ -437,7 +704,7 @@ def is_protected_rel_path(rel_path: str) -> bool:
     return False
 
 
-def generate_folder_manifest(folder: Path, version: str) -> dict[str, object]:
+def generate_folder_manifest(folder: Path, version: str, commit_sha: str = "") -> dict[str, object]:
     """Build manifest listing every app-shipped file relative to `folder`."""
     files: list[str] = []
     for p in sorted(folder.rglob("*")):
@@ -447,11 +714,27 @@ def generate_folder_manifest(folder: Path, version: str) -> dict[str, object]:
         if rel == MANIFEST_FILENAME or is_protected_rel_path(rel):
             continue
         files.append(rel)
-    return {"version": version, "files": files}
+    data: dict[str, object] = {"version": version, "files": files}
+    if commit_sha:
+        data["commit_sha"] = commit_sha
+    return data
 
 
-def write_folder_manifest(folder: Path, version: str) -> Path:
-    manifest = generate_folder_manifest(folder, version)
+def write_folder_manifest(
+    folder: Path,
+    version: str,
+    commit_sha: str = "",
+    tracked_files: Optional[list[str]] = None,
+) -> Path:
+    if tracked_files is not None:
+        manifest: dict[str, object] = {
+            "version": version,
+            "files": sorted(f for f in tracked_files if f != MANIFEST_FILENAME and not is_protected_rel_path(f)),
+        }
+        if commit_sha:
+            manifest["commit_sha"] = commit_sha
+    else:
+        manifest = generate_folder_manifest(folder, version, commit_sha=commit_sha)
     out = folder / MANIFEST_FILENAME
     out.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return out
@@ -462,6 +745,7 @@ def sync_folder_update(
     target_dir: Path,
     *,
     new_version: str = "",
+    commit_sha: str = "",
     backup_dir: Optional[Path] = None,
 ) -> dict[str, list[str]]:
     """Safely apply an update by adding new files, overwriting changed files,
@@ -560,7 +844,12 @@ def sync_folder_update(
                     version_to_write = str(json.loads(manifest_src.read_text(encoding="utf-8")).get("version") or "")
                 except (OSError, json.JSONDecodeError):
                     pass
-        write_folder_manifest(target_dir, version_to_write or "unknown")
+        write_folder_manifest(
+            target_dir,
+            version_to_write or "unknown",
+            commit_sha=commit_sha,
+            tracked_files=sorted(staged_files.keys()),
+        )
     except Exception:
         # Roll back atomically from backup_root.
         for rel in created_new:
@@ -587,7 +876,12 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def launch_detached_updater(staged_dir: Path, target_dir: Optional[Path] = None, new_version: str = "") -> None:
+def launch_detached_updater(
+    staged_dir: Path,
+    target_dir: Optional[Path] = None,
+    new_version: str = "",
+    commit_sha: str = "",
+) -> None:
     """Spawn a detached OS-native script to wait for exit, sync folder (add/overwrite/remove), and relaunch."""
     app_root = (target_dir or get_portable_root()).resolve()
     pid = os.getpid()
@@ -611,18 +905,23 @@ $target = {_ps_quote(str(app_root))}
 $backup = {_ps_quote(str(backup_dir.resolve()))}
 $manifestPath = Join-Path $target '{MANIFEST_FILENAME}'
 $newVersion = {_ps_quote(new_version)}
+$commitSha = {_ps_quote(commit_sha)}
 $relaunchExe = {_ps_quote(relaunch_exe)}
 $relaunchArgs = {_ps_quote(relaunch_args)}
 
-$protectedDirs = @('data', 'downloads')
+$protectedDirs = @('data', 'downloads', '.git', '.venv', 'venv', '__pycache__', 'build', 'dist')
 $protectedFiles = @('{PORTABLE_FLAG_NAME}', 'user_config.json')
-$protectedSuffixes = @('.sqlite', '.sqlite-wal', '.sqlite-shm', '.gdrive_part')
+$protectedSuffixes = @('.sqlite', '.sqlite-wal', '.sqlite-shm', '.gdrive_part', '.lnk', '.desktop', '.pyc', '.pyo')
 
 function Test-Protected([string]$rel) {{
     $n = $rel.Replace('\\', '/').TrimStart('./')
     if ([string]::IsNullOrWhiteSpace($n)) {{ return $true }}
-    $first = ($n -split '/')[0].ToLower()
+    $segs = $n -split '/'
+    $first = $segs[0].ToLower()
     if ($protectedDirs -contains $first) {{ return $true }}
+    foreach ($s in $segs) {{
+        if ($s.ToLower().EndsWith('.app')) {{ return $true }}
+    }}
     $base = [System.IO.Path]::GetFileName($n).ToLower()
     if ($protectedFiles -contains $base) {{ return $true }}
     foreach ($suf in $protectedSuffixes) {{
@@ -699,7 +998,7 @@ try {{
         }}
     }}
 
-    $manifestObj = @{{ version = $newVersion; files = @($stagedFiles.Keys | Sort-Object) }}
+    $manifestObj = @{{ version = $newVersion; commit_sha = $commitSha; files = @($stagedFiles.Keys | Sort-Object) }}
     $manifestObj | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
 }} catch {{
     foreach ($rel in $createdNew) {{
@@ -786,7 +1085,10 @@ Remove-Item -Path {_ps_quote(str(tmp_dir.resolve()))} -Recurse -Force -ErrorActi
     new_list_file.write_text("\n".join(new_files) + "\n", encoding="utf-8")
     remove_list_file.write_text("\n".join(remove_files) + "\n", encoding="utf-8")
     new_manifest_tmp = tmp_dir / "new_manifest.json"
-    new_manifest_tmp.write_text(json.dumps({"version": new_version, "files": new_files}, indent=2), encoding="utf-8")
+    manifest_payload: dict[str, object] = {"version": new_version, "files": new_files}
+    if commit_sha:
+        manifest_payload["commit_sha"] = commit_sha
+    new_manifest_tmp.write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
 
     if sys.platform == "darwin" and relaunch_exe.endswith("/Contents/MacOS/" + Path(relaunch_exe).name):
         bundle = str(Path(relaunch_exe).parents[2])
