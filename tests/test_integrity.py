@@ -36,15 +36,29 @@ from gdrive_dl.models import (
     ItemKind,
     ItemStatus,
     ConflictPolicy,
-    STATE_DB_NAME,
     TransientNetworkError,
 )
 from gdrive_dl.path_utils import get_part_path
-from gdrive_dl.state_store import SCHEMA_VERSION, StateStore
+from gdrive_dl.state_store import (
+    SCHEMA_VERSION,
+    StateStore,
+    get_legacy_state_db_path,
+)
 from gdrive_dl.url_parser import parse_urls_from_text
 
 
 class TestIntegrityHelpers(unittest.TestCase):
+    def setUp(self):
+        self.data_tmp = tempfile.TemporaryDirectory()
+        self.data_patch = patch(
+            "gdrive_dl.state_store.get_data_dir", return_value=self.data_tmp.name
+        )
+        self.data_patch.start()
+
+    def tearDown(self):
+        self.data_patch.stop()
+        self.data_tmp.cleanup()
+
     def test_detect_hardware_profile(self):
         hw = detect_hardware_profile()
         self.assertGreaterEqual(hw.cpu_cores, 1)
@@ -135,7 +149,7 @@ class TestIntegrityHelpers(unittest.TestCase):
 
     def test_state_store_migrates_v1_schema_safely(self):
         with tempfile.TemporaryDirectory() as tmp:
-            db_path = os.path.join(tmp, STATE_DB_NAME)
+            db_path = get_legacy_state_db_path(tmp)
             conn = sqlite3.connect(db_path)
             conn.executescript(
                 """
@@ -184,6 +198,11 @@ class TestCorruptionAutoRepairE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dest = self.tmp.name
+        self.data_tmp = tempfile.TemporaryDirectory()
+        self.data_patch = patch(
+            "gdrive_dl.state_store.get_data_dir", return_value=self.data_tmp.name
+        )
+        self.data_patch.start()
 
         # Build a 12 MiB deterministic binary payload (3 x 4 MiB blocks) + 2 small files.
         b0 = bytes((i * 17 + 3) % 256 for i in range(65536)) * 64  # 4 MiB
@@ -315,7 +334,9 @@ class TestCorruptionAutoRepairE2E(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=3)
+        self.data_patch.stop()
         self.tmp.cleanup()
+        self.data_tmp.cleanup()
 
     def _make_client(self, _settings=None) -> DriveClient:
         return DriveClient(

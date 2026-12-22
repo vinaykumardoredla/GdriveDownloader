@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import threading
 import time
 from typing import Optional
+
+from .app_info import get_data_dir
 
 from .models import (
     ConflictPolicy,
@@ -26,23 +29,30 @@ from .path_utils import (
 )
 
 SCHEMA_VERSION = "2"
+STATE_DIR_NAME = "download_state"
+
+
+def _destination_key(dest_dir: str) -> str:
+    """Return a stable, privacy-preserving key for a destination directory."""
+    normalized = os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(dest_dir))))
+    return hashlib.sha256(normalized.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def get_state_dir(dest_dir: str) -> str:
+    """Return per-destination recovery storage outside the user's download folder."""
+    return os.path.join(os.fspath(get_data_dir()), STATE_DIR_NAME, _destination_key(dest_dir))
 
 
 def get_state_db_path(dest_dir: str) -> str:
+    return os.path.join(get_state_dir(dest_dir), STATE_DB_NAME)
+
+
+def get_legacy_state_db_path(dest_dir: str) -> str:
+    """Return the old manifest location used by versions before external state storage."""
     return os.path.join(os.path.abspath(dest_dir), STATE_DB_NAME)
 
 
-def has_state_db(dest_dir: str) -> bool:
-    if not dest_dir:
-        return False
-    return os.path.isfile(to_fs_path(get_state_db_path(dest_dir)))
-
-
-def remove_state_db(dest_dir: str) -> None:
-    """Delete the manifest SQLite database files (-wal, -shm) cleanly."""
-    if not dest_dir:
-        return
-    base = get_state_db_path(dest_dir)
+def _remove_db_files(base: str) -> None:
     for suffix in ("", "-wal", "-shm"):
         target = to_fs_path(base + suffix)
         if os.path.isfile(target):
@@ -52,13 +62,71 @@ def remove_state_db(dest_dir: str) -> None:
                 pass
 
 
+def _migrate_legacy_state_db(dest_dir: str, new_path: str) -> str:
+    """Move a legacy in-folder database out safely, preserving committed WAL data."""
+    old_path = get_legacy_state_db_path(dest_dir)
+    old_fs_path = to_fs_path(old_path)
+    new_fs_path = to_fs_path(new_path)
+    if not os.path.isfile(old_fs_path):
+        return new_path
+
+    # If the external database already exists, it is authoritative; clean up any
+    # leftover legacy files from an interrupted/previous migration.
+    if os.path.isfile(new_fs_path):
+        _remove_db_files(old_path)
+        return new_path
+
+    try:
+        os.makedirs(to_fs_path(os.path.dirname(new_path)), exist_ok=True)
+        temp_path = new_path + ".migrating"
+        _remove_db_files(temp_path)
+        source = sqlite3.connect(old_fs_path, timeout=30.0)
+        target = sqlite3.connect(to_fs_path(temp_path), timeout=30.0)
+        try:
+            source.backup(target)
+            target.commit()
+        finally:
+            target.close()
+            source.close()
+        os.replace(to_fs_path(temp_path), new_fs_path)
+        _remove_db_files(old_path)
+        return new_path
+    except (OSError, sqlite3.Error):
+        # Preserve compatibility and all user state if the external data folder
+        # cannot be written or the old database cannot be copied.
+        _remove_db_files(new_path + ".migrating")
+        return old_path
+
+
+def has_state_db(dest_dir: str) -> bool:
+    if not dest_dir:
+        return False
+    return any(
+        os.path.isfile(to_fs_path(path))
+        for path in (get_state_db_path(dest_dir), get_legacy_state_db_path(dest_dir))
+    )
+
+
+def remove_state_db(dest_dir: str) -> None:
+    """Delete current and legacy SQLite manifests, including WAL/SHM sidecars."""
+    if not dest_dir:
+        return
+    _remove_db_files(get_state_db_path(dest_dir))
+    _remove_db_files(get_legacy_state_db_path(dest_dir))
+    try:
+        os.rmdir(to_fs_path(get_state_dir(dest_dir)))
+    except OSError:
+        pass
+
+
 class StateStore:
-    """Thread-safe SQLite manifest persisted in the destination directory."""
+    """Thread-safe SQLite manifest stored in per-destination application data."""
 
     def __init__(self, dest_dir: str):
         self.dest_dir = os.path.abspath(dest_dir)
         os.makedirs(to_fs_path(self.dest_dir), exist_ok=True)
-        self.db_path = get_state_db_path(self.dest_dir)
+        self.db_path = _migrate_legacy_state_db(self.dest_dir, get_state_db_path(self.dest_dir))
+        os.makedirs(to_fs_path(os.path.dirname(self.db_path)), exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             self.db_path,

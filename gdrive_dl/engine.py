@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import ctypes
@@ -52,15 +52,18 @@ from .path_utils import (
     sanitize_name,
     to_fs_path,
 )
-from .state_store import StateStore, has_state_db, remove_state_db
+from .state_store import StateStore, get_state_dir, has_state_db, remove_state_db
 
-LOCK_FILENAME = ".gdrive_dl.lock"
+LOCK_FILENAME = "download.lock"
+LEGACY_LOCK_FILENAME = ".gdrive_dl.lock"
 
 
 def _is_pid_alive(pid: int) -> bool:
-    """Check whether another process with `pid` is currently running."""
-    if pid <= 0 or pid == os.getpid():
+    """Check whether a process with `pid` is currently running."""
+    if pid <= 0:
         return False
+    if pid == os.getpid():
+        return True
     if sys.platform == "win32":
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
@@ -80,37 +83,74 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _read_lock_pid(lock_path: str) -> int:
+    try:
+        with open(to_fs_path(lock_path), "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        return int(raw) if raw.isdigit() else 0
+    except (OSError, ValueError):
+        return 0
+
+
 def _acquire_dest_lock(dest_dir: str) -> Optional[str]:
-    """Acquire an advisory PID lock file in `dest_dir`. Returns lock path, or None if busy."""
-    lock_path = to_fs_path(os.path.join(os.path.abspath(dest_dir), LOCK_FILENAME))
-    if os.path.isfile(lock_path):
+    """Acquire an exclusive per-destination PID lock outside the download folder."""
+    # Respect a lock left by an older app version before switching to the new
+    # application-data location. Remove stale legacy locks so they do not linger.
+    legacy_lock = os.path.join(os.path.abspath(dest_dir), LEGACY_LOCK_FILENAME)
+    if os.path.isfile(to_fs_path(legacy_lock)):
+        if _is_pid_alive(_read_lock_pid(legacy_lock)):
+            return None
         try:
-            with open(lock_path, "r", encoding="utf-8") as fh:
-                raw = fh.read().strip()
-            existing_pid = int(raw) if raw.isdigit() else 0
-            if _is_pid_alive(existing_pid):
-                return None
+            os.remove(to_fs_path(legacy_lock))
         except OSError:
             pass
+
     try:
-        with open(lock_path, "w", encoding="utf-8") as fh:
-            fh.write(str(os.getpid()))
-        return lock_path
+        state_dir = get_state_dir(dest_dir)
+        os.makedirs(to_fs_path(state_dir), exist_ok=True)
     except OSError:
         return None
+    lock_path = to_fs_path(os.path.join(state_dir, LOCK_FILENAME))
+
+    # O_EXCL makes simultaneous launches safe: only one process can create the lock.
+    for _attempt in range(2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            return lock_path
+        except FileExistsError:
+            if _is_pid_alive(_read_lock_pid(lock_path)):
+                return None
+            try:
+                os.remove(lock_path)
+            except OSError:
+                return None
+        except OSError:
+            return None
+    return None
 
 
 def _release_dest_lock(lock_path: Optional[str]) -> None:
     if not lock_path:
         return
+    released = False
     try:
         if os.path.isfile(lock_path):
             with open(lock_path, "r", encoding="utf-8") as fh:
                 raw = fh.read().strip()
             if raw == str(os.getpid()):
                 os.remove(lock_path)
+                released = True
     except OSError:
         pass
+    if released:
+        # After Clear Session, the lock may be the last file in this destination's
+        # private state directory. Remove the empty per-destination directory too.
+        try:
+            os.rmdir(os.path.dirname(lock_path))
+        except OSError:
+            pass
 
 
 def clear_session(dest_dir: str, *, remove_part_files: bool = True) -> dict[str, int]:
@@ -535,14 +575,32 @@ class DownloadEngine:
         create_local_dirs: bool,
     ) -> list[dict[str, str]]:
         # Track top-level names assigned in dest_dir to prevent folder/file collisions.
+        # Counts let us temporarily release the current root's own previous name before
+        # resolving it again, without accidentally releasing another root that shares it.
         access_issues: list[dict[str, str]] = []
         used_top_lower: set[str] = set()
+        top_name_counts: Counter[str] = Counter()
+
+        def reserve_top_name(path: str) -> None:
+            name = path.split("/", 1)[0].lower() if path else ""
+            if name:
+                top_name_counts[name] += 1
+                used_top_lower.add(name)
+
+        def release_top_name(path: str) -> None:
+            name = path.split("/", 1)[0].lower() if path else ""
+            if not name or top_name_counts[name] <= 0:
+                return
+            top_name_counts[name] -= 1
+            if top_name_counts[name] == 0:
+                del top_name_counts[name]
+                used_top_lower.discard(name)
+
         for existing_root in store.get_roots():
-            if existing_root.local_rel_dir:
-                used_top_lower.add(existing_root.local_rel_dir.split("/")[0].lower())
+            reserve_top_name(existing_root.local_rel_dir)
         for existing_item in store.get_items():
-            if "/" not in existing_item.local_rel_path and existing_item.local_rel_path:
-                used_top_lower.add(existing_item.local_rel_path.lower())
+            if existing_item.local_rel_path and "/" not in existing_item.local_rel_path:
+                reserve_top_name(existing_item.local_rel_path)
 
         multiple_urls = len(urls) > 1
         total_urls = len(urls)
@@ -569,6 +627,11 @@ class DownloadEngine:
             if parsed.item_id not in scan_root_ids:
                 scan_root_ids.append(parsed.item_id)
             existing_root = store.get_root(parsed.item_id)
+            if existing_root:
+                # This old assignment belongs to the root being rescanned. Keeping it
+                # in the occupied-name set would force a spurious ID-suffixed duplicate
+                # folder on every scan/resume cycle.
+                release_top_name(existing_root.local_rel_dir)
             emit_scan_progress(idx, existing_root.name if existing_root and existing_root.name else parsed.canonical_url)
             self._log("INFO", f"[{idx}/{total_urls}] Scanning URL: {parsed.canonical_url}")
             root_kind = parsed.kind
@@ -611,6 +674,7 @@ class DownloadEngine:
                         root_total=total_urls,
                         folders_before=folders_scanned,
                     )
+                    reserve_top_name(root_rec.local_rel_dir)
                 else:
                     # Single file or Workspace document URL.
                     if probed_entry is None:
@@ -647,11 +711,14 @@ class DownloadEngine:
                             root_total=total_urls,
                             folders_before=folders_scanned,
                         )
+                        reserve_top_name(root_rec.local_rel_dir)
                         emit_scan_progress(idx, root_rec.name or parsed.canonical_url)
                         continue
 
                     existing_item = store.get_item(f"{parsed.item_id}:ROOT:{parsed.item_id}")
                     existing_base = existing_item.local_rel_path if existing_item else None
+                    if existing_base:
+                        release_top_name(existing_base)
                     export_fmt = settings.export_format_for(final_kind)
                     display_base = sanitize_name(name, parsed.item_id)
                     if export_fmt:
@@ -662,6 +729,7 @@ class DownloadEngine:
                         used_top_lower,
                         existing_assignment=existing_base,
                     )
+                    reserve_top_name(local_name)
                     item = DownloadItem(
                         item_uid=f"{parsed.item_id}:ROOT:{parsed.item_id}",
                         root_id=parsed.item_id,

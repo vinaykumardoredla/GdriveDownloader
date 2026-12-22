@@ -1,15 +1,51 @@
 """Unit tests for gdrive_dl.state_store reconciliation."""
 
 import os
+import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from gdrive_dl.models import ConflictPolicy, DownloadItem, ItemKind, ItemStatus
 from gdrive_dl.path_utils import get_part_path
-from gdrive_dl.state_store import StateStore
+from gdrive_dl.state_store import (
+    StateStore,
+    get_legacy_state_db_path,
+    get_state_db_path,
+)
 
 
 class TestStateStore(unittest.TestCase):
+    def setUp(self):
+        self.data_tmp = tempfile.TemporaryDirectory()
+        self.data_patch = patch(
+            "gdrive_dl.state_store.get_data_dir", return_value=self.data_tmp.name
+        )
+        self.data_patch.start()
+
+    def tearDown(self):
+        self.data_patch.stop()
+        self.data_tmp.cleanup()
+
+    def test_manifest_is_stored_outside_destination_and_legacy_state_migrates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_path = get_legacy_state_db_path(tmp)
+            conn = sqlite3.connect(legacy_path)
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO meta(key, value) VALUES('legacy', 'preserved')")
+            conn.commit()
+            conn.close()
+
+            store = StateStore(tmp)
+            try:
+                self.assertEqual(store.get_meta("legacy"), "preserved")
+                self.assertEqual(store.db_path, get_state_db_path(tmp))
+                self.assertFalse(os.path.exists(legacy_path))
+                self.assertFalse(os.path.exists(os.path.join(tmp, ".gdrive_dl_state.sqlite-wal")))
+                self.assertFalse(os.path.exists(os.path.join(tmp, ".gdrive_dl_state.sqlite-shm")))
+            finally:
+                store.close()
+
     def test_reconcile_done_missing_mismatch_and_part(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = StateStore(tmp)

@@ -10,13 +10,20 @@ import re
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 from gdrive_dl.drive_client import DriveClient
-from gdrive_dl.engine import DownloadEngine, LOCK_FILENAME, clear_session, export_report
+from gdrive_dl.engine import (
+    DownloadEngine,
+    LEGACY_LOCK_FILENAME,
+    LOCK_FILENAME,
+    clear_session,
+    export_report,
+)
 from gdrive_dl.models import AppSettings, EngineEvent, ItemStatus
 from gdrive_dl.path_utils import get_part_path
-from gdrive_dl.state_store import StateStore
+from gdrive_dl.state_store import StateStore, get_state_db_path, get_state_dir
 from gdrive_dl.url_parser import parse_urls_from_text
 
 
@@ -378,11 +385,18 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         self.base = self.state["base_url"]
         self.tmp = tempfile.TemporaryDirectory()
         self.dest = self.tmp.name
+        self.data_tmp = tempfile.TemporaryDirectory()
+        self.data_patch = patch(
+            "gdrive_dl.state_store.get_data_dir", return_value=self.data_tmp.name
+        )
+        self.data_patch.start()
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        self.data_patch.stop()
         self.tmp.cleanup()
+        self.data_tmp.cleanup()
 
     def _make_engine(self):
         ev_q: "queue.Queue[EngineEvent]" = queue.Queue()
@@ -529,7 +543,7 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         self.assertEqual(len(os.listdir(os.path.join(self.dest, "SixtyFiles"))), 60)
 
         # Delete state DB to simulate lost manifest; delete one local file to simulate missing item.
-        db_file = os.path.join(self.dest, ".gdrive_dl_state.sqlite")
+        db_file = get_state_db_path(self.dest)
         for suffix in ("", "-wal", "-shm"):
             if os.path.exists(db_file + suffix):
                 os.remove(db_file + suffix)
@@ -562,12 +576,14 @@ class TestDownloaderEngineE2E(unittest.TestCase):
             fh.write(b"temp-bytes")
         store = StateStore(self.dest)
         store.close()
-        self.assertTrue(os.path.isfile(os.path.join(self.dest, ".gdrive_dl_state.sqlite")))
+        self.assertTrue(os.path.isfile(get_state_db_path(self.dest)))
+        self.assertFalse(os.path.exists(os.path.join(self.dest, ".gdrive_dl_state.sqlite")))
 
         stats = clear_session(self.dest, remove_part_files=True)
         self.assertEqual(stats["removed_parts"], 1)
         self.assertTrue(os.path.isfile(saved_file))
         self.assertFalse(os.path.exists(part_file))
+        self.assertFalse(os.path.exists(get_state_db_path(self.dest)))
         self.assertFalse(os.path.exists(os.path.join(self.dest, ".gdrive_dl_state.sqlite")))
 
         # 2. Verify active foreign PID lock blocks concurrent run safely.
@@ -575,7 +591,7 @@ class TestDownloaderEngineE2E(unittest.TestCase):
 
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
         try:
-            lock_path = os.path.join(self.dest, LOCK_FILENAME)
+            lock_path = os.path.join(self.dest, LEGACY_LOCK_FILENAME)
             with open(lock_path, "w", encoding="utf-8") as fh:
                 fh.write(str(sleeper.pid))
             engine, ev_q = self._make_engine()
@@ -607,7 +623,8 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         events2 = self._drain_events(ev_q2)
         finished2 = [e for e in events2 if e.type == "finished"]
         self.assertEqual(finished2[-1].payload["outcome"], "scan_complete")
-        self.assertFalse(os.path.exists(os.path.join(self.dest, LOCK_FILENAME)))
+        self.assertFalse(os.path.exists(os.path.join(self.dest, LEGACY_LOCK_FILENAME)))
+        self.assertFalse(os.path.exists(os.path.join(get_state_dir(self.dest), LOCK_FILENAME)))
 
     def test_mixed_public_locked_and_missing_urls_report_exact_issues(self):
         public_url = "https://drive.google.com/drive/folders/1PairFolder123456789"
@@ -650,6 +667,7 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         preview_events = self._drain_events(ev_q)
         self.assertEqual([e for e in preview_events if e.type == "finished"][-1].payload["outcome"], "scan_complete")
         self.assertFalse(os.path.exists(os.path.join(self.dest, "Sample Pair")))
+        self.assertEqual(os.listdir(self.dest), [])  # Preview state stays out of the download folder.
         scan_progress = [e.payload for e in preview_events if e.type == "scan_progress"]
         self.assertTrue(scan_progress)
         self.assertGreaterEqual(max(int(e.get("files_found", 0)) for e in scan_progress), 2)
@@ -663,6 +681,19 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.dest, "Sample Pair", "hello.txt")))
         self.assertTrue(os.path.isfile(os.path.join(self.dest, "Sample Pair", "big_video_.bin")))
         self.assertTrue(os.path.isdir(os.path.join(self.dest, "Sample Pair", "Empty")))
+        self.assertEqual(os.listdir(self.dest), ["Sample Pair"])
+
+        # Re-scanning an already downloaded root must reuse its existing output folder,
+        # not create an unnecessary `Sample Pair (1PairF...)` sibling.
+        reqs_before = dict(self.state["download_requests"])
+        self.assertTrue(engine.start(mode="scan_and_download", dest_dir=self.dest, settings=settings, urls=urls))
+        engine.wait(timeout=15)
+        rescan_events = self._drain_events(ev_q)
+        self.assertEqual([e for e in rescan_events if e.type == "finished"][-1].payload["outcome"], "completed")
+        self.assertEqual(os.listdir(self.dest), ["Sample Pair"])
+        self.assertEqual(self.state["download_requests"], reqs_before)
+        self.assertFalse(os.path.exists(os.path.join(self.dest, ".gdrive_dl_state.sqlite")))
+        self.assertFalse(os.path.exists(os.path.join(self.dest, ".gdrive_dl.lock")))
 
     def test_single_locked_folder_reports_access_issue(self):
         locked_url = "https://drive.google.com/drive/folders/1PrivateFolder123456"

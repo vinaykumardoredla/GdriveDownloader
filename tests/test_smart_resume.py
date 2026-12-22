@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from gdrive_dl.models import (
     AppSettings,
@@ -27,6 +28,17 @@ from gdrive_dl.state_store import (
 
 
 class TestSmartTaskInspection(unittest.TestCase):
+    def setUp(self):
+        self.data_tmp = tempfile.TemporaryDirectory()
+        self.data_patch = patch(
+            "gdrive_dl.state_store.get_data_dir", return_value=self.data_tmp.name
+        )
+        self.data_patch.start()
+
+    def tearDown(self):
+        self.data_patch.stop()
+        self.data_tmp.cleanup()
+
     def test_empty_folder_reports_none(self):
         with tempfile.TemporaryDirectory() as tmp:
             info = inspect_task_progress(tmp)
