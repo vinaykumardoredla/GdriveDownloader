@@ -75,6 +75,15 @@ python -m unittest discover -s tests -v
 - `tools/` — Icon generator (`generate_icon.py`) and optional portable archive script (`build_release.py`)
 - `tests/` — Unit and end-to-end integration tests (local mock HTTP & GitHub Releases servers)
 
+## Support
+
+If this tool helped you, please consider supporting me on YouTube by subscribing, liking, and sharing:
+
+- **YouTube (VKD):** [https://www.youtube.com/@vinaykumardoredla](https://www.youtube.com/@vinaykumardoredla)
+- **Support via Razorpay:** [https://razorpay.me/@vinaykumardoredla](https://razorpay.me/@vinaykumardoredla)
+
+Every bit of support means a lot — thank you!
+
 ## License
 
 [MIT License](LICENSE)
