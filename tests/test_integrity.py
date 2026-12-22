@@ -31,6 +31,7 @@ from gdrive_dl.models import (
     EngineEvent,
     ItemKind,
     ItemStatus,
+    ConflictPolicy,
     STATE_DB_NAME,
 )
 from gdrive_dl.path_utils import get_part_path
@@ -416,6 +417,58 @@ class TestCorruptionAutoRepairE2E(unittest.TestCase):
             self.assertEqual(fh.read(), self.small_b)
         with open(gamma_path, "rb") as fh:
             self.assertEqual(fh.read(), self.small_c)
+
+    def test_scan_hashes_same_size_file_and_queues_repair_without_size_trust(self):
+        ev_q: "queue.Queue[EngineEvent]" = queue.Queue()
+        engine = DownloadEngine(ev_q, client_factory=self._make_client)
+        urls, _ = parse_urls_from_text("https://drive.google.com/drive/folders/1IntegrityFolder1234")
+        settings = AppSettings(delay_between_files=0.0, max_retries=1, min_free_disk_mb=0)
+        engine.start(mode="scan_and_download", dest_dir=self.dest, settings=settings, urls=urls)
+        engine.wait(timeout=15)
+
+        target = os.path.join(self.dest, "IntegrityPack", "beta.bin")
+        with open(target, "r+b") as fh:
+            fh.seek(20)
+            fh.write(b"\x00")
+        full_hits_before = self.state["full_hits"].get("1SmallBeta1234567890", 0)
+
+        while not ev_q.empty():
+            ev_q.get_nowait()
+        engine.start(mode="scan_only", dest_dir=self.dest, settings=settings, urls=urls)
+        engine.wait(timeout=15)
+
+        store = StateStore(self.dest)
+        try:
+            items = store.get_items()
+            beta = next(it for it in items if it.item_id == "1SmallBeta1234567890")
+            self.assertEqual(beta.status, ItemStatus.PENDING)
+            self.assertEqual(beta.integrity_status, "corrupt")
+        finally:
+            store.close()
+        # Scan detects content corruption but does not perform the repair transfer.
+        self.assertEqual(self.state["full_hits"].get("1SmallBeta1234567890", 0), full_hits_before)
+
+    def test_skip_existing_policy_still_validates_content(self):
+        ev_q: "queue.Queue[EngineEvent]" = queue.Queue()
+        engine = DownloadEngine(ev_q, client_factory=self._make_client)
+        urls, _ = parse_urls_from_text("https://drive.google.com/drive/folders/1IntegrityFolder1234")
+        base = AppSettings(delay_between_files=0.0, max_retries=1, min_free_disk_mb=0)
+        engine.start(mode="scan_and_download", dest_dir=self.dest, settings=base, urls=urls)
+        engine.wait(timeout=15)
+        beta_path = os.path.join(self.dest, "IntegrityPack", "beta.bin")
+        with open(beta_path, "r+b") as fh:
+            fh.seek(10)
+            fh.write(b"\xFF")
+        beta_hits = self.state["full_hits"].get("1SmallBeta1234567890", 0)
+        strict = AppSettings(
+            delay_between_files=0.0, max_retries=1, min_free_disk_mb=0,
+            conflict_policy=ConflictPolicy.SKIP_EXISTING.value,
+        )
+        engine.start(mode="scan_and_download", dest_dir=self.dest, settings=strict, urls=urls)
+        engine.wait(timeout=15)
+        self.assertEqual(self.state["full_hits"].get("1SmallBeta1234567890", 0), beta_hits + 1)
+        with open(beta_path, "rb") as fh:
+            self.assertEqual(fh.read(), self.small_b)
 
     def test_closed_range_refusal_falls_back_cleanly(self):
         self.state["allow_closed_range"] = False

@@ -538,10 +538,11 @@ class TestDownloaderEngineE2E(unittest.TestCase):
         engine.start(mode="scan_and_download", dest_dir=self.dest, settings=settings, urls=urls)
         engine.wait(timeout=20)
         self.assertTrue(os.path.isfile(missing_one))
-        # part_00 was already verified complete on disk via _DRIVE_ivd size -> NOT re-downloaded!
+        # The lost manifest had no trusted checksum baseline; equal size alone is
+        # insufficient, so existing data is fetched again and freshly SHA-256 baselined.
         self.assertEqual(
             self.state["download_requests"].get("1ManyFile0000000000X"),
-            reqs_before.get("1ManyFile0000000000X"),
+            reqs_before.get("1ManyFile0000000000X", 0) + 1,
         )
         # part_05 WAS re-downloaded!
         self.assertEqual(

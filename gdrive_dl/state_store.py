@@ -740,22 +740,22 @@ class StateStore:
             if final_exists:
                 local_size = os.path.getsize(final_path)
                 if conflict_policy == ConflictPolicy.SKIP_EXISTING and local_size > 0:
+                    # Never treat a same-size/reserved/backup file as downloaded.
+                    # Leave it in the queue so the downloader can validate a trusted
+                    # MD5/SHA-256 reference or fetch and establish one.
                     if part_exists:
                         try:
                             os.remove(part_path)
                             stats["cleaned_stale_part"] += 1
                         except OSError:
                             pass
-                    if item.status != ItemStatus.DONE:
-                        self.update_item(
-                            item.item_uid,
-                            status=ItemStatus.DONE,
-                            bytes_downloaded=local_size,
-                            last_error="Skipped existing file",
-                        )
-                        stats["skipped_existing"] += 1
-                    else:
-                        stats["verified_done"] += 1
+                    self.update_item(
+                        item.item_uid,
+                        status=ItemStatus.PENDING,
+                        bytes_downloaded=0,
+                        last_error="Existing file requires content verification",
+                    )
+                    stats["requeued_mismatch"] += 1
                     continue
 
                 # SMART_RESUME: trust exact size match when expected_size is known.

@@ -588,7 +588,7 @@ class FileDownloader:
         """
         default_bs = choose_block_size(item.expected_size)
         tracker = BlockHashTracker.from_json(item.part_blocks_json, default_block_size=default_bs)
-        if not self.settings.verify_integrity or not tracker.completed_hashes or resume_offset <= 0:
+        if not tracker.completed_hashes or resume_offset <= 0:
             return resume_offset, tracker, False
 
         try:
@@ -695,10 +695,10 @@ class FileDownloader:
         tracker: BlockHashTracker,
     ) -> tuple[Optional[object], Optional[object], BlockHashTracker]:
         """Build MD5, SHA-256, and fresh block-hash tracker state from already-saved `.gdrive_part` bytes."""
-        need_md5 = bool(item.md5_checksum and self.settings.verify_md5)
-        need_sha = bool(self.settings.verify_integrity)
+        need_md5 = bool(item.md5_checksum)
+        need_sha = True
         md5_h = hashlib.md5() if need_md5 else None
-        sha_h = hashlib.sha256() if need_sha else None
+        sha_h = hashlib.sha256()
         fresh_tracker = BlockHashTracker(block_size=tracker.block_size)
         if written <= 0 or not os.path.isfile(to_fs_path(part_path)):
             return md5_h, sha_h, fresh_tracker
@@ -751,52 +751,37 @@ class FileDownloader:
         # Fast-path checks for existing finalized file (never trust a file flagged 'corrupt'!).
         if os.path.isfile(final_path) and policy != ConflictPolicy.OVERWRITE and item.integrity_status != "corrupt":
             local_size = os.path.getsize(final_path)
-            if policy == ConflictPolicy.SKIP_EXISTING and local_size > 0:
-                self.store.update_item(
-                    item.item_uid,
-                    status=ItemStatus.DONE,
-                    bytes_downloaded=local_size,
-                    last_error="Skipped existing file",
-                )
-                return True
             if item.expected_size is not None and local_size == item.expected_size:
-                need_md5 = bool(item.md5_checksum and self.settings.verify_md5)
-                need_sha = bool(item.local_sha256 and self.settings.verify_integrity)
-                if (need_md5 or need_sha) and item.integrity_status not in ("ok", "repaired"):
-                    got_md5, got_sha = compute_file_hashes(
-                        final_path, need_md5=need_md5, need_sha256=need_sha
-                    )
-                    md5_ok = (not need_md5) or (got_md5 and got_md5.lower() == item.md5_checksum.lower())  # type: ignore[union-attr]
-                    sha_ok = (not need_sha) or (got_sha and got_sha.lower() == item.local_sha256.lower())  # type: ignore[union-attr]
-                    if md5_ok and sha_ok:
-                        self.store.update_item(
-                            item.item_uid,
-                            status=ItemStatus.DONE,
-                            bytes_downloaded=local_size,
-                            local_sha256=got_sha or item.local_sha256,
-                            last_verified_at=time.time(),
-                            integrity_status="ok",
-                            last_error="",
-                        )
-                        return True
-                    self._log(
-                        "WARN",
-                        f"Integrity mismatch on existing file '{item.name}' — auto-repairing via fresh download.",
-                    )
-                    self.store.update_item(
-                        item.item_uid,
-                        integrity_status="corrupt",
-                        clear_local_sha256=True,
-                        clear_part_blocks=True,
-                    )
-                else:
+                need_md5 = bool(item.md5_checksum)
+                got_md5, got_sha = compute_file_hashes(
+                    final_path,
+                    need_md5=need_md5,
+                    need_sha256=True,
+                    stop_event=self.stop_event,
+                )
+                md5_ok = (not need_md5) or (got_md5 and got_md5.lower() == item.md5_checksum.lower())  # type: ignore[union-attr]
+                sha_ok = (not item.local_sha256) or (got_sha and got_sha.lower() == item.local_sha256.lower())  # type: ignore[union-attr]
+                if (need_md5 or item.local_sha256) and md5_ok and sha_ok:
                     self.store.update_item(
                         item.item_uid,
                         status=ItemStatus.DONE,
                         bytes_downloaded=local_size,
+                        local_sha256=got_sha or item.local_sha256,
+                        last_verified_at=time.time(),
+                        integrity_status="ok",
                         last_error="",
                     )
                     return True
+                self._log(
+                    "WARN" if (need_md5 or item.local_sha256) else "INFO",
+                    f"Existing file '{item.name}' has no trusted matching content; validating by fresh download.",
+                )
+                self.store.update_item(
+                    item.item_uid,
+                    integrity_status="corrupt" if (need_md5 or item.local_sha256) else None,
+                    clear_local_sha256=True,
+                    clear_part_blocks=True,
+                )
 
         # Avoid wasting Drive quota on duplicate file IDs (shortcuts/duplicate roots).
         if policy != ConflictPolicy.OVERWRITE and not os.path.isfile(final_path):
@@ -927,7 +912,7 @@ class FileDownloader:
                 and total_size is not None
                 and os.path.getsize(final_path) == total_size
             ):
-                if item.md5_checksum and self.settings.verify_md5:
+                if item.md5_checksum:
                     if compute_file_md5(final_path).lower() == item.md5_checksum.lower():
                         self._log("OK", f"Already complete on disk (verified): {item.local_rel_path}")
                         self.store.update_item(
@@ -939,20 +924,8 @@ class FileDownloader:
                         )
                         return True
                 else:
-                    self._log("OK", f"Already complete on disk (size matches): {item.local_rel_path}")
-                    if os.path.isfile(part_path):
-                        try:
-                            os.remove(part_path)
-                        except OSError:
-                            pass
-                    self.store.update_item(
-                        item.item_uid,
-                        status=ItemStatus.DONE,
-                        expected_size=total_size,
-                        bytes_downloaded=total_size,
-                        last_error="",
-                    )
-                    return True
+                    # Size alone does not prove that an existing file contains source data.
+                    self._log("INFO", f"Same-size file has no trusted checksum; validating by re-download: {item.local_rel_path}")
 
             if total_size is not None:
                 self._check_disk_space(max(0, total_size - written))
@@ -972,8 +945,8 @@ class FileDownloader:
                     item, part_path, written, block_tracker
                 )
             else:
-                hasher = hashlib.md5() if (item.md5_checksum and self.settings.verify_md5) else None
-                sha_hasher = hashlib.sha256() if self.settings.verify_integrity else None
+                hasher = hashlib.md5() if item.md5_checksum else None
+                sha_hasher = hashlib.sha256()
                 block_tracker = BlockHashTracker(block_size=choose_block_size(total_size))
 
             chunk_bytes = self.settings.chunk_size_kb * 1024
@@ -999,8 +972,7 @@ class FileDownloader:
                             hasher.update(chunk)
                         if sha_hasher is not None:
                             sha_hasher.update(chunk)
-                        if self.settings.verify_integrity:
-                            block_tracker.update(chunk)
+                        block_tracker.update(chunk)
                         n = len(chunk)
                         written += n
                         session_bytes += n
@@ -1041,7 +1013,7 @@ class FileDownloader:
                                 item.item_uid,
                                 bytes_downloaded=written,
                                 expected_size=total_size,
-                                part_blocks_json=block_tracker.to_json() if self.settings.verify_integrity else None,
+                                part_blocks_json=block_tracker.to_json(),
                             )
                             last_checkpoint_t = now
                             last_checkpoint_b = written
@@ -1056,7 +1028,7 @@ class FileDownloader:
                         status=ItemStatus.PAUSED,
                         bytes_downloaded=written,
                         expected_size=total_size,
-                        part_blocks_json=block_tracker.to_json() if self.settings.verify_integrity else None,
+                        part_blocks_json=block_tracker.to_json(),
                         last_error="Paused — progress saved",
                     )
                     raise
@@ -1070,7 +1042,7 @@ class FileDownloader:
                         item.item_uid,
                         status=ItemStatus.PAUSED,
                         bytes_downloaded=written,
-                        part_blocks_json=block_tracker.to_json() if self.settings.verify_integrity else None,
+                        part_blocks_json=block_tracker.to_json(),
                         last_error=f"Connection dropped: {exc}",
                     )
                     raise TransientNetworkError(f"Connection interrupted during '{item.name}': {exc}") from exc
@@ -1080,7 +1052,7 @@ class FileDownloader:
                         item.item_uid,
                         status=ItemStatus.PAUSED,
                         bytes_downloaded=written,
-                        part_blocks_json=block_tracker.to_json() if self.settings.verify_integrity else None,
+                        part_blocks_json=block_tracker.to_json(),
                         last_error=f"Disk write error: {exc}",
                     )
                     # Disk full errors should stop cleanly rather than retrying forever.
@@ -1102,7 +1074,7 @@ class FileDownloader:
                     status=ItemStatus.PAUSED,
                     bytes_downloaded=written,
                     expected_size=total_size,
-                    part_blocks_json=block_tracker.to_json() if self.settings.verify_integrity else None,
+                    part_blocks_json=block_tracker.to_json(),
                     last_error=f"Incomplete stream ({written}/{total_size} bytes)",
                 )
                 raise TransientNetworkError(
@@ -1174,8 +1146,8 @@ class FileDownloader:
             last_progress_t = 0.0
             last_checkpoint_t = start_mono
             last_checkpoint_b = 0
-            hasher = hashlib.md5() if (item.md5_checksum and self.settings.verify_md5) else None
-            sha_hasher = hashlib.sha256() if self.settings.verify_integrity else None
+            hasher = hashlib.md5() if item.md5_checksum else None
+            sha_hasher = hashlib.sha256()
             block_tracker = BlockHashTracker(block_size=choose_block_size(total_size))
             chunk_bytes = self.settings.chunk_size_kb * 1024
             speed_limit_bps = self.settings.speed_limit_kbps * 1024 if self.settings.speed_limit_kbps > 0 else 0
@@ -1190,8 +1162,7 @@ class FileDownloader:
                             hasher.update(chunk)
                         if sha_hasher is not None:
                             sha_hasher.update(chunk)
-                        if self.settings.verify_integrity:
-                            block_tracker.update(chunk)
+                        block_tracker.update(chunk)
                         written += len(chunk)
                         now = time.monotonic()
                         elapsed = max(0.001, now - start_mono)
@@ -1217,7 +1188,7 @@ class FileDownloader:
                                 item.item_uid,
                                 bytes_downloaded=written,
                                 expected_size=total_size,
-                                part_blocks_json=block_tracker.to_json() if self.settings.verify_integrity else None,
+                                part_blocks_json=block_tracker.to_json(),
                             )
                             last_checkpoint_t = now
                             last_checkpoint_b = written
@@ -1232,7 +1203,7 @@ class FileDownloader:
                         status=ItemStatus.PAUSED,
                         bytes_downloaded=written,
                         expected_size=total_size,
-                        part_blocks_json=block_tracker.to_json() if self.settings.verify_integrity else None,
+                        part_blocks_json=block_tracker.to_json(),
                         last_error="Paused — progress saved",
                     )
                     raise
@@ -1242,7 +1213,7 @@ class FileDownloader:
                         item.item_uid,
                         status=ItemStatus.PAUSED,
                         bytes_downloaded=written,
-                        part_blocks_json=block_tracker.to_json() if self.settings.verify_integrity else None,
+                        part_blocks_json=block_tracker.to_json(),
                         last_error=f"Connection dropped: {exc}",
                     )
                     raise TransientNetworkError(f"Connection interrupted during '{item.name}': {exc}") from exc

@@ -359,10 +359,21 @@ class DownloadEngine:
             self._emit_snapshot(store, root_ids=root_ids_filter)
 
             if mode == "scan_only":
+                # Scanning also verifies contents of completed files. Damaged or
+                # unverifiable files are marked for repair; this action does not fetch.
+                self._emit("state", phase="verifying")
+                scan_verify = self._verify_downloaded_files(
+                    store, settings, root_ids=root_ids_filter
+                )
                 summary = store.get_summary(root_ids=root_ids_filter)
+                need_repair = scan_verify["corrupt"] + scan_verify["missing"]
                 outcome = "scan_complete"
-                outcome_message = f"Scan complete: {summary['total']} item(s) indexed."
+                outcome_message = (
+                    f"Scan complete: {summary['total']} item(s) indexed; "
+                    f"{scan_verify['healthy']} verified, {need_repair} need repair."
+                )
                 self._log("OK", outcome_message)
+                self._emit_snapshot(store, root_ids=root_ids_filter)
                 return
 
             # Pre-download storage health check (writable + byte-exact write/read probe + FAT32 4 GB limit).
@@ -410,7 +421,7 @@ class DownloadEngine:
                     outcome = "verify_complete"
                     outcome_message = (
                         f"Found {broken} damaged/missing file(s) ({verify_summary['corrupt']} corrupt, "
-                        f"{verify_summary['missing']} missing). Enable auto-repair or click Resume to re-download."
+                        f"{verify_summary['missing']} missing). Enable auto-repair or click Download Files to re-download."
                     )
                     self._log("WARN", outcome_message)
                     return
@@ -420,15 +431,7 @@ class DownloadEngine:
                     f"{verify_summary['missing']} missing)...",
                 )
             elif (
-                mode in ("resume", "scan_and_download", "download_preview")
-                and settings.verify_integrity
-                and settings.auto_repair_corrupt
-                and (
-                    had_interruption
-                    or reconcile_stats.get("resumable_part", 0) > 0
-                    or reconcile_stats.get("requeued_missing", 0) > 0
-                    or reconcile_stats.get("requeued_mismatch", 0) > 0
-                )
+                mode in ("resume", "retry_failed", "scan_and_download", "download_preview")
             ):
                 scope_ids = None if mode == "resume" else root_ids_filter
                 if store.get_items(statuses=[ItemStatus.DONE], root_ids=scope_ids):
@@ -458,7 +461,7 @@ class DownloadEngine:
                 )
         except DownloadPausedError:
             outcome = "paused"
-            outcome_message = "Paused safely. Click Start / Resume to continue from where you stopped."
+            outcome_message = "Paused safely. Click Download Files to continue from where you stopped."
             self._log("WARN", outcome_message)
         except DownloadCancelledError:
             outcome = "stopped"
@@ -1005,8 +1008,9 @@ class DownloadEngine:
                     None,
                     f"Size mismatch ({local_size} vs {it.expected_size} bytes)",
                 )
-            need_md5 = bool(it.md5_checksum and settings.verify_md5)
-            need_sha = bool(settings.verify_integrity or it.local_sha256)
+            need_md5 = bool(it.md5_checksum)
+            # Resume integrity is mandatory, even when optional transfer verification was disabled.
+            need_sha = True
             if need_md5 or need_sha:
                 try:
                     got_md5, got_sha = compute_file_hashes(
@@ -1033,6 +1037,9 @@ class DownloadEngine:
                         None,
                         "SHA-256 mismatch (file corrupted on disk) — auto-repair queued",
                     )
+                # A file without a saved SHA-256 or Drive MD5 has no trusted content identity.
+                if not it.local_sha256 and not it.md5_checksum:
+                    return it, "corrupt", None, "No trusted checksum baseline; re-downloading to verify actual contents"
                 return it, "healthy", got_sha, ""
             return it, "healthy", None, ""
 

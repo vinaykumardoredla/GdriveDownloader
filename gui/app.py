@@ -126,7 +126,7 @@ def _friendly_note(item: DownloadItem) -> str:
     if st == ItemStatus.UNSUPPORTED:
         return "Google web app has no downloadable file"
     if st == ItemStatus.PAUSED:
-        return "Progress saved — click Resume anytime"
+        return "Progress saved - click Download Files to continue"
     if st == ItemStatus.SKIPPED:
         return "Skipped by you"
     if not err:
@@ -1446,7 +1446,7 @@ class GdriveDownloaderApp:
 
         self.btn_preview = ttk.Button(
             action_row,
-            text="Preview First",
+            text="Scan Files",
             style="Control.TButton",
             command=self._on_preview_click,
         )
@@ -1454,12 +1454,12 @@ class GdriveDownloaderApp:
 
         # Tooltips
         self._add_tooltip(self.btn_primary, "Click to start download, click again to stop safely")
-        self._add_tooltip(self.btn_preview, "Click to scan and preview, click again to stop")
+        self._add_tooltip(self.btn_preview, "Scan file contents and verify hashes; click again to stop")
 
         # Underline-on-hover for all action buttons
         self._add_hover_underline(self.btn_primary)
         self._add_hover_underline(self.btn_preview)
-        self._add_tooltip(self.btn_primary, "Pause — save exact progress, keep temp file, resume later from same spot")
+        self._add_tooltip(self.btn_primary, "Click to start; click again to stop safely and save progress")
 
         self.btn_toggle_details = ttk.Button(
             action_row, text="Hide Files", style="Secondary.TButton", command=self._on_toggle_details
@@ -1801,7 +1801,7 @@ class GdriveDownloaderApp:
                 else:
                     self._subtitle_label.pack(anchor="w", pady=(1, 0))
             self.btn_open_folder.configure(text="Open" if is_compact else "Open Folder")
-            self.btn_preview.configure(text="Preview" if is_compact else "Preview First")
+            self.btn_preview.configure(text="Scan" if is_compact else "Scan Files")
             if is_compact:
                 self.tree["displaycolumns"] = ("name", "size", "status")
             else:
@@ -3270,10 +3270,10 @@ class GdriveDownloaderApp:
         if self.engine.is_running:
             if self._active_run_mode == "scan_only":
                 self.engine.request_stop()
-                self.phase_var.set("Stopping preview…")
+                self.phase_var.set("Stopping scan…")
                 self.btn_preview.configure(text="Stopping…", state="disabled")
             else:
-                # If a download is running, don't interrupt it from preview button
+                # If a download is running, do not interrupt it from the scan button
                 self.toast.show("Download in progress – use Download Files button to pause")
             return
         self._cancel_net_retry()
@@ -3326,13 +3326,13 @@ class GdriveDownloaderApp:
         running = self.engine.is_running
         if running and self._active_run_mode == "scan_only":
             self.btn_primary.configure(text="Download Files", state="disabled")
-            self.btn_preview.configure(text="Stop Preview", state="normal")
+            self.btn_preview.configure(text="Stop Scan", state="normal")
         elif running:
             self.btn_primary.configure(text="Stop Download", state="normal")
-            self.btn_preview.configure(text="Preview First", state="disabled")
+            self.btn_preview.configure(text="Scan Files", state="disabled")
         else:
             self.btn_primary.configure(text="Download Files", state="normal")
-            self.btn_preview.configure(text="Preview First", state="normal")
+            self.btn_preview.configure(text="Scan Files", state="normal")
         self.btn_settings.configure(state="disabled" if running else "normal")
         self._update_inspector()
 
@@ -3503,7 +3503,7 @@ class GdriveDownloaderApp:
                     else f"✓ All done! {done} file(s) saved."
                 )
             elif outcome == "scan_complete":
-                self.phase_var.set(f"Preview ready — {s.get('total', 0)} file(s) found")
+                self.phase_var.set(f"Scan complete — {s.get('total', 0)} file(s) found")
             elif outcome == "verify_complete":
                 vs = p.get("verify_summary") or {}
                 bad = int(vs.get("corrupt", 0) or 0) + int(vs.get("missing", 0) or 0)
@@ -3515,7 +3515,7 @@ class GdriveDownloaderApp:
             elif outcome == "storage_error":
                 self.phase_var.set("Storage health check failed")
             elif outcome == "paused":
-                self.phase_var.set("Paused — click Resume to continue")
+                self.phase_var.set("Paused - click Download Files to continue")
             elif outcome == "stopped":
                 self.phase_var.set("Paused — progress saved")
             elif outcome == "cancelled":
@@ -3540,7 +3540,7 @@ class GdriveDownloaderApp:
                 self.summary_var.set(f"{s.get('total', 0)} files ready to review")
                 self.overall_pb.configure(value=100.0)
                 self.file_pb.configure(value=0.0)
-                self.current_file_var.set("Preview ready — review the Files tab below.")
+                self.current_file_var.set("Scan complete - review the Files tab below.")
             else:
                 self._set_progress_summary()
                 if outcome == "completed" and s.get("total", 0) > 0 and done == s.get("total", 0):
