@@ -1487,6 +1487,9 @@ class GdriveDownloaderApp:
         self.btn_cancel = ttk.Button(
             action_row, text="Cancel", style="Control.TButton", command=self._on_cancel_session
         )
+        # Tooltips for Pause/Cancel clarity.
+        self._add_tooltip(self.btn_primary, "Pause — save exact progress, keep temp file, resume later from same spot")
+        self._add_tooltip(self.btn_cancel, "Cancel — stop download, DELETE temp file (.gdrive_part), clear queue")
 
         self.btn_toggle_details = ttk.Button(
             action_row, text="Hide Files", style="Secondary.TButton", command=self._on_toggle_details
@@ -3340,6 +3343,28 @@ class GdriveDownloaderApp:
         else:
             self._preview_pending_key = None
 
+    def _add_tooltip(self, widget: tk.Widget, text: str) -> None:
+        """Add a simple hover tooltip to a widget."""
+        tip = tk.Toplevel(widget)
+        tip.withdraw()
+        tip.overrideredirect(True)
+        tip.attributes("-topmost", True)
+        label = tk.Label(tip, text=text, bg="#ffffe0", fg="#000000", relief="solid", bd=1, font=("Segoe UI", 8), padx=6, pady=3)
+        label.pack()
+
+        def enter(_e):
+            x = widget.winfo_rootx() + widget.winfo_width() // 2
+            y = widget.winfo_rooty() - 30
+            tip.geometry(f"+{x}+{y}")
+            tip.deiconify()
+
+        def leave(_e):
+            tip.withdraw()
+
+        widget.bind("<Enter>", enter, add="+")
+        widget.bind("<Leave>", leave, add="+")
+        widget.bind("<Destroy>", lambda _e: tip.destroy(), add="+")
+
     def _on_pause(self) -> None:
         if self.engine.is_running:
             self.engine.request_pause()
@@ -3350,10 +3375,22 @@ class GdriveDownloaderApp:
     def _on_cancel_session(self) -> None:
         if not self.engine.is_running:
             return
+        # Show how much partial data would be lost.
+        part_total = 0
+        dest = self.dest_var.get().strip()
+        if dest and os.path.isdir(dest):
+            for root, _dirs, files in os.walk(dest):
+                for fname in files:
+                    if fname.endswith(".gdrive_part"):
+                        try:
+                            part_total += os.path.getsize(os.path.join(root, fname))
+                        except OSError:
+                            pass
+        part_msg = f" ({format_bytes(part_total)} of partial progress will be lost)" if part_total > 0 else ""
         choice = messagebox.askyesno(
             "Cancel & Clear Queue?",
-            "Cancel stops this download, removes unfinished temp files (.gdrive_part), "
-            "and clears the queue.\n\n"
+            f"Cancel stops this download, removes unfinished temp files (.gdrive_part), "
+            f"and clears the queue.{part_msg}\n\n"
             "Already saved files will NOT be deleted.\n\n"
             "Choose 'Yes' to cancel & clear, or 'No' to keep going "
             "(use Pause if you want to resume later).",
