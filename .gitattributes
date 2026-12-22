@@ -1,0 +1,18 @@
+* text=auto
+
+# Keep shell & macOS .command launchers strictly LF (avoid \r errors)
+*.sh text eol=lf
+*.command text eol=lf
+*.desktop text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Keep Windows batch files CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets
+*.ico binary
+*.icns binary
+*.png binary

@@ -1,0 +1,266 @@
+"""Unit & integration tests for gdrive_dl.updater and gdrive_dl.app_info."""
+
+from __future__ import annotations
+
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import threading
+import unittest
+import zipfile
+
+from gdrive_dl.app_info import MANIFEST_FILENAME, normalize_repo_slug
+from gdrive_dl.updater import (
+    UpdateError,
+    check_for_updates,
+    download_and_verify_update,
+    is_newer_version,
+    is_protected_rel_path,
+    parse_sha256_sums,
+    safe_extract_archive,
+    select_asset_for_platform,
+    sync_folder_update,
+    write_folder_manifest,
+)
+
+
+class TestUpdater(unittest.TestCase):
+    def test_version_and_repo_normalization(self):
+        self.assertTrue(is_newer_version("v1.1.0", "1.0.0"))
+        self.assertTrue(is_newer_version("1.0.0", "1.0.0-beta.1"))
+        self.assertFalse(is_newer_version("1.0.0", "v1.0.0"))
+        self.assertFalse(is_newer_version("1.2", "1.2.0"))
+        self.assertEqual(normalize_repo_slug("https://github.com/alice/my-repo.git"), "alice/my-repo")
+        self.assertEqual(normalize_repo_slug("alice/my-repo/"), "alice/my-repo")
+        self.assertEqual(normalize_repo_slug("not valid"), "")
+
+    def test_platform_asset_selection(self):
+        assets = [
+            {"name": "GdriveDownloader-v1.1.0-Windows-x64-Setup.exe"},
+            {"name": "GdriveDownloader-v1.1.0-Windows-x64-Portable.zip"},
+            {"name": "GdriveDownloader-v1.1.0-macOS-arm64-Portable.zip"},
+            {"name": "GdriveDownloader-v1.1.0-macOS-x64-Portable.zip"},
+            {"name": "GdriveDownloader-v1.1.0-Linux-x64-Portable.tar.gz"},
+            {"name": "SHA256SUMS.txt"},
+        ]
+        self.assertEqual(
+            select_asset_for_platform(assets, "Windows", "AMD64")["name"],
+            "GdriveDownloader-v1.1.0-Windows-x64-Portable.zip",
+        )
+        self.assertEqual(
+            select_asset_for_platform(assets, "Darwin", "arm64")["name"],
+            "GdriveDownloader-v1.1.0-macOS-arm64-Portable.zip",
+        )
+        self.assertEqual(
+            select_asset_for_platform(assets, "Darwin", "x86_64")["name"],
+            "GdriveDownloader-v1.1.0-macOS-x64-Portable.zip",
+        )
+        self.assertEqual(
+            select_asset_for_platform(assets, "Linux", "x86_64")["name"],
+            "GdriveDownloader-v1.1.0-Linux-x64-Portable.tar.gz",
+        )
+
+    def test_protected_paths_and_sha_sums(self):
+        self.assertTrue(is_protected_rel_path("data/settings.json"))
+        self.assertTrue(is_protected_rel_path("downloads/video.mp4"))
+        self.assertTrue(is_protected_rel_path("portable.flag"))
+        self.assertTrue(is_protected_rel_path(".gdrive_dl_state.sqlite"))
+        self.assertFalse(is_protected_rel_path("_internal/requests/__init__.py"))
+        digest = "a" * 64
+        parsed = parse_sha256_sums(f"{digest}  GdriveDownloader-v1.1.0-Windows-x64-Portable.zip\n")
+        self.assertEqual(parsed["GdriveDownloader-v1.1.0-Windows-x64-Portable.zip"], digest)
+
+    def test_zip_slip_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_zip = Path(tmp) / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "pwned")
+            with self.assertRaises(UpdateError):
+                safe_extract_archive(bad_zip, Path(tmp) / "out")
+
+    def test_sync_add_overwrite_remove_and_preserve_user_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "app"
+            staged = Path(tmp) / "staged"
+            (target / "_internal" / "old_mod").mkdir(parents=True)
+            (target / "data").mkdir(parents=True)
+            (target / "downloads").mkdir(parents=True)
+
+            # Old v1.0.0 shipped files
+            (target / "app.exe").write_text("exe-v1", encoding="utf-8")
+            (target / "_internal" / "core.py").write_text("core-v1", encoding="utf-8")
+            (target / "_internal" / "old_mod" / "removed.dll").write_text("old-dll", encoding="utf-8")
+            write_folder_manifest(target, "1.0.0")
+
+            # Protected user data & personal file inside the portable folder
+            (target / "portable.flag").write_text("keep", encoding="utf-8")
+            (target / "data" / "settings.json").write_text('{"k":"v"}', encoding="utf-8")
+            (target / "downloads" / "movie.mp4").write_bytes(b"movie-bytes")
+            (target / "my_notes.txt").write_text("do not delete me", encoding="utf-8")
+
+            # Staged v1.1.0 files (modified core & exe, removed old_mod/removed.dll, added new_feature.dll)
+            (staged / "_internal").mkdir(parents=True)
+            (staged / "app.exe").write_text("exe-v2", encoding="utf-8")
+            (staged / "_internal" / "core.py").write_text("core-v2", encoding="utf-8")
+            (staged / "_internal" / "new_feature.dll").write_text("new-dll", encoding="utf-8")
+            # Even if archive accidentally had data/settings.json, protected rule must skip overwriting it.
+            (staged / "data").mkdir(parents=True)
+            (staged / "data" / "settings.json").write_text('{"bad":true}', encoding="utf-8")
+
+            result = sync_folder_update(staged, target, new_version="1.1.0")
+            self.assertEqual(result["added"], ["_internal/new_feature.dll"])
+            self.assertIn("app.exe", result["overwritten"])
+            self.assertIn("_internal/core.py", result["overwritten"])
+            self.assertEqual(result["removed"], ["_internal/old_mod/removed.dll"])
+
+            # Verify files on disk
+            self.assertEqual((target / "app.exe").read_text(encoding="utf-8"), "exe-v2")
+            self.assertEqual((target / "_internal" / "new_feature.dll").read_text(encoding="utf-8"), "new-dll")
+            self.assertFalse((target / "_internal" / "old_mod").exists())  # empty obsolete dir removed!
+            self.assertEqual((target / "data" / "settings.json").read_text(encoding="utf-8"), '{"k":"v"}')
+            self.assertEqual((target / "downloads" / "movie.mp4").read_bytes(), b"movie-bytes")
+            self.assertEqual((target / "my_notes.txt").read_text(encoding="utf-8"), "do not delete me")
+
+            manifest = json.loads((target / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["version"], "1.1.0")
+            self.assertIn("_internal/new_feature.dll", manifest["files"])
+            self.assertNotIn("_internal/old_mod/removed.dll", manifest["files"])
+
+    def test_mock_github_release_check_download_and_sha_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a fake portable zip for the current platform (Windows/Linux/macOS test host)
+            zip_path = Path(tmp) / "GdriveDownloader-v2.0.0-Windows-x64-Portable.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("GdriveDownloader/GdriveDownloader.exe", b"new-binary-v2")
+                zf.writestr("GdriveDownloader/_internal/mod.py", b"v2-mod")
+            zip_bytes = zip_path.read_bytes()
+            good_sha = hashlib.sha256(zip_bytes).hexdigest()
+            sums_bytes = f"{good_sha}  {zip_path.name}\n".encode("utf-8")
+
+            # Also linux tar.gz in case tests run on Linux CI
+            tar_path = Path(tmp) / "GdriveDownloader-v2.0.0-Linux-x64-Portable.tar.gz"
+            src_dir = Path(tmp) / "linux_src" / "GdriveDownloader"
+            src_dir.mkdir(parents=True)
+            (src_dir / "GdriveDownloader").write_bytes(b"new-linux-v2")
+            with tarfile.open(tar_path, "w:gz") as tf:
+                tf.add(src_dir, arcname="GdriveDownloader")
+            tar_bytes = tar_path.read_bytes()
+            tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+            sums_bytes += f"{tar_sha}  {tar_path.name}\n".encode("utf-8")
+
+            state = {"base": ""}
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_GET(self):
+                    if self.path == "/repos/alice/gdrive/releases/latest":
+                        body = json.dumps(
+                            {
+                                "tag_name": "v2.0.0",
+                                "html_url": f"{state['base']}/release",
+                                "body": "Added portable multi-platform updates!",
+                                "assets": [
+                                    {
+                                        "name": zip_path.name,
+                                        "size": len(zip_bytes),
+                                        "browser_download_url": f"{state['base']}/{zip_path.name}",
+                                    },
+                                    {
+                                        "name": tar_path.name,
+                                        "size": len(tar_bytes),
+                                        "browser_download_url": f"{state['base']}/{tar_path.name}",
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "size": len(sums_bytes),
+                                        "browser_download_url": f"{state['base']}/SHA256SUMS.txt",
+                                    },
+                                ],
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == f"/{zip_path.name}":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(zip_bytes)
+                    elif self.path == f"/{tar_path.name}":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(tar_bytes)))
+                        self.end_headers()
+                        self.wfile.write(tar_bytes)
+                    elif self.path == "/SHA256SUMS.txt":
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(sums_bytes)))
+                        self.end_headers()
+                        self.wfile.write(sums_bytes)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            state["base"] = f"http://127.0.0.1:{srv.server_address[1]}"
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                info = check_for_updates("alice/gdrive", current_version="1.0.0", api_base_url=state["base"])
+                self.assertTrue(info.has_update)
+                self.assertEqual(info.latest_version, "2.0.0")
+                self.assertTrue(bool(info.expected_sha256))
+
+                staged = download_and_verify_update(info, staging_root=Path(tmp) / "stage")
+                self.assertTrue(staged.is_dir())
+
+                # Verify tampered checksum rejects update safely AND cleans staging dir!
+                info.expected_sha256 = "0" * 64
+                stage2 = Path(tmp) / "stage2"
+                with self.assertRaises(UpdateError):
+                    download_and_verify_update(info, staging_root=stage2)
+                self.assertFalse(stage2.exists())
+
+                # Verify cache hit avoids duplicate HTTP request and up-to-date skips SHA256SUMS.txt
+                from gdrive_dl.updater import clear_update_cache
+
+                clear_update_cache()
+                hits = {"api": 0, "sums": 0}
+                orig_do_get = Handler.do_GET
+
+                def _counting_get(self_h):
+                    if self_h.path == "/repos/alice/gdrive/releases/latest":
+                        hits["api"] += 1
+                    elif self_h.path == "/SHA256SUMS.txt":
+                        hits["sums"] += 1
+                    return orig_do_get(self_h)
+
+                Handler.do_GET = _counting_get
+                try:
+                    up_to_date = check_for_updates(
+                        "alice/gdrive", current_version="2.0.0", api_base_url=state["base"], use_cache=True
+                    )
+                    self.assertFalse(up_to_date.has_update)
+                    self.assertEqual(hits["api"], 1)
+                    self.assertEqual(hits["sums"], 0)
+                    # Second call with use_cache=True returns cached result without another request.
+                    up_to_date_2 = check_for_updates(
+                        "alice/gdrive", current_version="2.0.0", api_base_url=state["base"], use_cache=True
+                    )
+                    self.assertFalse(up_to_date_2.has_update)
+                    self.assertEqual(hits["api"], 1)
+                finally:
+                    Handler.do_GET = orig_do_get
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

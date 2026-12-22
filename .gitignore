@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# PyInstaller & release outputs
+build/
+dist/
+*.spec
+
+# Portable user data & download state
+data/
+downloads/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.gdrive_part
+portable.flag
+.app_manifest.json
+assets/release_info.json
+
+# Generated macOS app wrapper & local launchers/shortcuts
+*.app/
+*.lnk
+*.desktop
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

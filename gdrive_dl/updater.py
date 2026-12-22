@@ -1,0 +1,860 @@
+"""GitHub Releases update checker and safe portable in-place folder updater."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from typing import Callable, Optional
+import zipfile
+
+import requests
+
+from .app_info import (
+    APP_NAME,
+    MANIFEST_FILENAME,
+    PORTABLE_FLAG_NAME,
+    get_data_dir,
+    get_portable_root,
+    get_release_info,
+    normalize_repo_slug,
+)
+
+PROTECTED_TOP_DIRS = {"data", "downloads"}
+PROTECTED_FILES = {PORTABLE_FLAG_NAME, "user_config.json"}
+PROTECTED_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".gdrive_part")
+
+_VER_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?")
+_UPDATE_CACHE: dict[tuple[str, str, str], tuple[float, UpdateInfo]] = {}
+_UPDATE_CACHE_LOCK = threading.Lock()
+_UPDATE_CACHE_TTL_S = 180.0
+
+
+def clear_update_cache() -> None:
+    with _UPDATE_CACHE_LOCK:
+        _UPDATE_CACHE.clear()
+
+
+class UpdateError(Exception):
+    """Raised when checking, downloading, verifying, or applying an update fails."""
+
+
+@dataclass
+class UpdateInfo:
+    current_version: str
+    latest_version: str
+    has_update: bool
+    repo: str
+    release_url: str
+    release_notes: str = ""
+    asset_name: str = ""
+    asset_url: str = ""
+    asset_size: int = 0
+    expected_sha256: str = ""
+
+
+def parse_version(raw: str) -> tuple[tuple[int, ...], int, str]:
+    """Parse semver-like string into a sortable tuple (nums, is_final, pre)."""
+    text = (raw or "").strip()
+    m = _VER_RE.match(text)
+    if not m:
+        return ((0,), 0, text)
+    nums = tuple(int(p) for p in m.group(1).split("."))
+    # Pad to at least 3 components so 1.2 == 1.2.0
+    if len(nums) < 3:
+        nums = nums + (0,) * (3 - len(nums))
+    pre = m.group(2) or ""
+    # Final releases sort after prereleases of the same numeric version.
+    is_final = 0 if pre else 1
+    return (nums, is_final, pre)
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    return parse_version(latest) > parse_version(current)
+
+
+def current_platform_tag(system: Optional[str] = None, machine: Optional[str] = None) -> str:
+    sys_name = (system or platform.system()).lower()
+    mach = (machine or platform.machine()).lower()
+    if "windows" in sys_name or sys_name == "win32":
+        return "windows-arm64" if ("arm" in mach or "aarch" in mach) else "windows-x64"
+    if "darwin" in sys_name or "macos" in sys_name:
+        return "macos-arm64" if ("arm" in mach or "aarch" in mach) else "macos-x64"
+    return "linux-arm64" if ("arm" in mach or "aarch" in mach) else "linux-x64"
+
+
+def select_asset_for_platform(
+    assets: list[dict],
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> Optional[dict]:
+    """Pick the best portable release archive for the given OS/architecture."""
+    tag = current_platform_tag(system, machine)
+    os_part, arch_part = tag.split("-", 1)
+
+    def _matches(name: str, require_arch: bool = True) -> bool:
+        low = name.lower()
+        if "setup" in low or "checksum" in low or low.endswith(".txt"):
+            return False
+        if os_part == "windows":
+            if "win" not in low or not low.endswith(".zip"):
+                return False
+        elif os_part == "macos":
+            if ("mac" not in low and "darwin" not in low) or not low.endswith(".zip"):
+                return False
+        else:
+            if "linux" not in low or not (low.endswith(".tar.gz") or low.endswith(".tgz") or low.endswith(".zip")):
+                return False
+        if not require_arch:
+            return True
+        if arch_part == "arm64":
+            return "arm64" in low or "aarch64" in low or "apple" in low
+        return "x64" in low or "x86_64" in low or "amd64" in low or "intel" in low
+
+    # Prefer explicit portable + arch match, then arch match, then OS-only match.
+    for require_portable in (True, False):
+        for require_arch in (True, False):
+            for asset in assets:
+                name = str(asset.get("name") or "")
+                if require_portable and "portable" not in name.lower():
+                    continue
+                if _matches(name, require_arch=require_arch):
+                    return asset
+    return None
+
+
+def parse_sha256_sums(text: str) -> dict[str, str]:
+    """Parse standard sha256sum output lines (`<hash>  <filename>`)."""
+    result: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].lower(), parts[1].strip().lstrip("*").strip()
+        if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            result[os.path.basename(name)] = digest
+    return result
+
+
+def compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def check_for_updates(
+    repo_slug: str = "",
+    *,
+    current_version: str = "",
+    timeout_s: int = 15,
+    api_base_url: str = "https://api.github.com",
+    session: Optional[requests.Session] = None,
+    use_cache: bool = False,
+) -> UpdateInfo:
+    """Query GitHub Releases latest endpoint and compare with current app version."""
+    bundled_ver, bundled_repo = get_release_info()
+    cur_ver = (current_version or bundled_ver).lstrip("vV")
+    repo = normalize_repo_slug(repo_slug) or bundled_repo
+    if not repo:
+        raise UpdateError(
+            "No GitHub repository is configured yet. "
+            "Open Settings → Updates and enter 'owner/repo'."
+        )
+
+    cache_key = (repo.lower(), cur_ver, api_base_url.rstrip("/"))
+    if use_cache:
+        with _UPDATE_CACHE_LOCK:
+            hit = _UPDATE_CACHE.get(cache_key)
+            if hit and (time.monotonic() - hit[0]) < _UPDATE_CACHE_TTL_S:
+                return hit[1]
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"GdriveDownloader/{cur_ver}",
+    }
+    url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases/latest"
+
+    def _perform(http: requests.Session) -> UpdateInfo:
+        try:
+            resp = http.get(url, headers=headers, timeout=timeout_s)
+        except requests.RequestException as exc:
+            raise UpdateError(f"Could not reach GitHub to check updates: {exc}") from exc
+
+        if resp.status_code == 404:
+            raise UpdateError(f"No published releases were found for '{repo}' yet.")
+        if resp.status_code == 403:
+            raise UpdateError("GitHub API rate limit reached. Please try again in a few minutes.")
+        if resp.status_code != 200:
+            raise UpdateError(f"GitHub returned HTTP {resp.status_code} while checking updates.")
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise UpdateError("Received invalid JSON from GitHub Releases API.") from exc
+
+        tag = str(data.get("tag_name") or "").strip()
+        latest = tag.lstrip("vV")
+        if not latest:
+            raise UpdateError("Latest GitHub release is missing a version tag.")
+
+        has_upd = is_newer_version(latest, cur_ver)
+        assets = list(data.get("assets") or [])
+        chosen = select_asset_for_platform(assets) if has_upd else None
+        expected_sha = ""
+        # Skip downloading SHA256SUMS.txt when already up to date (cuts requests in half!).
+        if has_upd and chosen:
+            sums_asset = next(
+                (a for a in assets if str(a.get("name") or "").lower() in ("sha256sums.txt", "sha256sums")),
+                None,
+            )
+            if sums_asset and sums_asset.get("browser_download_url"):
+                try:
+                    sums_resp = http.get(
+                        str(sums_asset["browser_download_url"]),
+                        headers={"User-Agent": headers["User-Agent"]},
+                        timeout=timeout_s,
+                    )
+                    if sums_resp.status_code == 200:
+                        sums_map = parse_sha256_sums(sums_resp.text)
+                        expected_sha = sums_map.get(str(chosen.get("name") or ""), "")
+                except requests.RequestException:
+                    pass
+
+        return UpdateInfo(
+            current_version=cur_ver,
+            latest_version=latest,
+            has_update=has_upd,
+            repo=repo,
+            release_url=str(data.get("html_url") or f"https://github.com/{repo}/releases"),
+            release_notes=str(data.get("body") or "").strip(),
+            asset_name=str(chosen.get("name") or "") if chosen else "",
+            asset_url=str(chosen.get("browser_download_url") or "") if chosen else "",
+            asset_size=int(chosen.get("size") or 0) if chosen else 0,
+            expected_sha256=expected_sha,
+        )
+
+    if session is not None:
+        info = _perform(session)
+    else:
+        with requests.Session() as http:
+            info = _perform(http)
+
+    with _UPDATE_CACHE_LOCK:
+        _UPDATE_CACHE[cache_key] = (time.monotonic(), info)
+    return info
+
+
+def download_and_verify_update(
+    info: UpdateInfo,
+    *,
+    staging_root: Optional[Path] = None,
+    stop_event: Optional[threading.Event] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    session: Optional[requests.Session] = None,
+    timeout_s: int = 30,
+) -> Path:
+    """Download the release archive, verify SHA-256 (if available), and extract safely.
+
+    Returns the extracted `staged_dir` matching the target portable folder layout.
+    """
+    if not info.asset_url or not info.asset_name:
+        raise UpdateError(
+            "No downloadable portable package for your operating system was attached to this release."
+        )
+
+    work_dir = staging_root or (get_data_dir() / ".update_tmp")
+    if work_dir.exists():
+        shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    archive_path = work_dir / info.asset_name
+    headers = {"User-Agent": f"GdriveDownloader/{info.current_version}"}
+    if progress_cb:
+        progress_cb(0, info.asset_size, f"Downloading {info.asset_name}…")
+
+    def _download(http: requests.Session) -> None:
+        try:
+            with http.get(info.asset_url, headers=headers, stream=True, timeout=timeout_s) as resp:
+                if resp.status_code != 200:
+                    raise UpdateError(f"Failed to download update (HTTP {resp.status_code}).")
+                total = int(resp.headers.get("Content-Length") or info.asset_size or 0)
+                written = 0
+                last_report_t = 0.0
+                with open(archive_path, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=128 * 1024):
+                        if stop_event and stop_event.is_set():
+                            raise UpdateError("Update cancelled.")
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        written += len(chunk)
+                        now = time.monotonic()
+                        if progress_cb and (now - last_report_t >= 0.1 or (total and written >= total)):
+                            progress_cb(written, total, f"Downloading {info.asset_name}…")
+                            last_report_t = now
+        except requests.RequestException as exc:
+            raise UpdateError(f"Network error while downloading update: {exc}") from exc
+
+    try:
+        if session is not None:
+            _download(session)
+        else:
+            with requests.Session() as http:
+                _download(http)
+
+        if stop_event and stop_event.is_set():
+            raise UpdateError("Update cancelled.")
+
+        if info.expected_sha256:
+            if progress_cb:
+                progress_cb(info.asset_size, info.asset_size, "Verifying checksum…")
+            actual = compute_sha256(archive_path)
+            if actual != info.expected_sha256.lower():
+                raise UpdateError(
+                    "Update integrity check (SHA-256) failed — download may be corrupted. Aborting safely."
+                )
+
+        if stop_event and stop_event.is_set():
+            raise UpdateError("Update cancelled.")
+
+        if progress_cb:
+            progress_cb(info.asset_size, info.asset_size, "Extracting update files…")
+        raw_extract = work_dir / "extracted"
+        safe_extract_archive(archive_path, raw_extract)
+        staged_dir = unwrap_single_root_dir(raw_extract)
+        return staged_dir
+    except Exception:
+        # Clean up partial/corrupt/cancelled staging directory so disk stays tidy.
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+
+
+def _ensure_within(base: Path, target: Path, member_name: str) -> None:
+    base_abs = os.path.abspath(base)
+    target_abs = os.path.abspath(target)
+    try:
+        common = os.path.commonpath([base_abs, target_abs])
+    except ValueError as exc:
+        raise UpdateError(f"Unsafe archive path detected: {member_name}") from exc
+    if os.path.normcase(common) != os.path.normcase(base_abs):
+        raise UpdateError(f"Unsafe archive path detected: {member_name}")
+
+
+def safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
+    """Safely extract .zip or .tar.gz while blocking Zip-Slip/Tar-Slip and unsafe links."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    low = archive_path.name.lower()
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for member in zf.infolist():
+                name = member.filename
+                if name.startswith("/") or name.startswith("\\") or ":" in name.split("/")[0]:
+                    raise UpdateError(f"Unsafe zip path detected: {name}")
+                target = dest_dir / name
+                _ensure_within(dest_dir, target, name)
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                # Preserve Unix executable permissions stored by GitHub Actions zip builds.
+                unix_mode = (member.external_attr >> 16) & 0o777
+                if unix_mode and os.name != "nt":
+                    try:
+                        os.chmod(target, unix_mode)
+                    except OSError:
+                        pass
+    elif low.endswith(".tar.gz") or low.endswith(".tgz"):
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if member.issym() or member.islnk() or member.isdev():
+                    raise UpdateError(f"Unsafe tar entry type rejected: {member.name}")
+                if member.name.startswith("/") or member.name.startswith("\\"):
+                    raise UpdateError(f"Unsafe tar path detected: {member.name}")
+                target = dest_dir / member.name
+                _ensure_within(dest_dir, target, member.name)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    src = tf.extractfile(member)
+                    if src is not None:
+                        with src, open(target, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        if member.mode and os.name != "nt":
+                            try:
+                                os.chmod(target, member.mode & 0o777)
+                            except OSError:
+                                pass
+    else:
+        raise UpdateError(f"Unsupported update archive format: {archive_path.name}")
+
+
+def unwrap_single_root_dir(extracted_dir: Path) -> Path:
+    """If archive extracted a single top folder (e.g. GdriveDownloader/), return that folder."""
+    entries = [p for p in extracted_dir.iterdir()]
+    if len(entries) == 1 and entries[0].is_dir():
+        # Don't unwrap a macOS `.app` bundle itself — its parent is the portable root.
+        if entries[0].suffix == ".app":
+            return extracted_dir
+        return entries[0]
+    return extracted_dir
+
+
+def is_protected_rel_path(rel_path: str) -> bool:
+    """Return True if a relative path holds user data and must NEVER be modified/deleted."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if not norm:
+        return True
+    first = norm.split("/", 1)[0].lower()
+    if first in PROTECTED_TOP_DIRS:
+        return True
+    base = norm.rsplit("/", 1)[-1].lower()
+    if base in {f.lower() for f in PROTECTED_FILES}:
+        return True
+    if base.endswith(PROTECTED_SUFFIXES):
+        return True
+    return False
+
+
+def generate_folder_manifest(folder: Path, version: str) -> dict[str, object]:
+    """Build manifest listing every app-shipped file relative to `folder`."""
+    files: list[str] = []
+    for p in sorted(folder.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(folder).as_posix()
+        if rel == MANIFEST_FILENAME or is_protected_rel_path(rel):
+            continue
+        files.append(rel)
+    return {"version": version, "files": files}
+
+
+def write_folder_manifest(folder: Path, version: str) -> Path:
+    manifest = generate_folder_manifest(folder, version)
+    out = folder / MANIFEST_FILENAME
+    out.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return out
+
+
+def sync_folder_update(
+    staged_dir: Path,
+    target_dir: Path,
+    *,
+    new_version: str = "",
+    backup_dir: Optional[Path] = None,
+) -> dict[str, list[str]]:
+    """Safely apply an update by adding new files, overwriting changed files,
+    and removing obsolete previously-shipped app files while preserving user data.
+
+    Rolls back automatically from `backup_dir` if an error occurs mid-update.
+    """
+    target_dir = Path(target_dir).resolve()
+    staged_dir = Path(staged_dir).resolve()
+    backup_root = Path(backup_dir) if backup_dir else (target_dir / "data" / ".update_backup")
+    if backup_root.exists():
+        shutil.rmtree(backup_root, ignore_errors=True)
+    backup_root.mkdir(parents=True, exist_ok=True)
+
+    # Read previously shipped app file list (if available) so we only remove obsolete app files,
+    # NEVER arbitrary user files sitting in the portable folder!
+    old_manifest_path = target_dir / MANIFEST_FILENAME
+    old_files: set[str] = set()
+    if old_manifest_path.exists():
+        try:
+            data = json.loads(old_manifest_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("files"), list):
+                old_files = {
+                    str(f).replace("\\", "/").lstrip("./")
+                    for f in data["files"]
+                    if not is_protected_rel_path(str(f))
+                }
+        except (OSError, json.JSONDecodeError):
+            old_files = set()
+
+    staged_files: dict[str, Path] = {}
+    for p in sorted(staged_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(staged_dir).as_posix()
+        if rel == MANIFEST_FILENAME or is_protected_rel_path(rel):
+            continue
+        staged_files[rel] = p
+
+    to_remove = sorted(f for f in old_files if f not in staged_files and not is_protected_rel_path(f))
+
+    added: list[str] = []
+    overwritten: list[str] = []
+    removed: list[str] = []
+    backed_up: list[str] = []
+    created_new: list[str] = []
+
+    try:
+        # 1. Back up existing files that will be overwritten or removed.
+        for rel in sorted(set(staged_files.keys()) | set(to_remove)):
+            dst = target_dir / rel
+            if dst.is_file():
+                bkp = backup_root / rel
+                bkp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, bkp)
+                backed_up.append(rel)
+
+        # 2. Add new files and overwrite existing app files.
+        for rel, src in staged_files.items():
+            dst = target_dir / rel
+            existed = dst.is_file()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            if os.name != "nt":
+                try:
+                    os.chmod(dst, src.stat().st_mode & 0o777)
+                except OSError:
+                    pass
+            if existed:
+                overwritten.append(rel)
+            else:
+                added.append(rel)
+                created_new.append(rel)
+
+        # 3. Remove obsolete files from the old release manifest.
+        for rel in to_remove:
+            dst = target_dir / rel
+            if dst.is_file():
+                dst.unlink()
+                removed.append(rel)
+                # Clean up now-empty parent directories inside target_dir (never target_dir itself).
+                parent = dst.parent
+                while parent != target_dir and parent.exists():
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+
+        # 4. Write refreshed manifest.
+        version_to_write = new_version
+        if not version_to_write:
+            manifest_src = staged_dir / MANIFEST_FILENAME
+            if manifest_src.exists():
+                try:
+                    version_to_write = str(json.loads(manifest_src.read_text(encoding="utf-8")).get("version") or "")
+                except (OSError, json.JSONDecodeError):
+                    pass
+        write_folder_manifest(target_dir, version_to_write or "unknown")
+    except Exception:
+        # Roll back atomically from backup_root.
+        for rel in created_new:
+            try:
+                (target_dir / rel).unlink(missing_ok=True)
+            except OSError:
+                pass
+        for rel in backed_up:
+            try:
+                src_bkp = backup_root / rel
+                dst = target_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_bkp, dst)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(backup_root, ignore_errors=True)
+
+    return {"added": added, "overwritten": overwritten, "removed": removed}
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def launch_detached_updater(staged_dir: Path, target_dir: Optional[Path] = None, new_version: str = "") -> None:
+    """Spawn a detached OS-native script to wait for exit, sync folder (add/overwrite/remove), and relaunch."""
+    app_root = (target_dir or get_portable_root()).resolve()
+    pid = os.getpid()
+    tmp_dir = get_data_dir() / ".update_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir = tmp_dir / "backup"
+
+    relaunch_exe = str(Path(sys.executable).resolve())
+    relaunch_args = ""
+    if not getattr(sys, "frozen", False):
+        main_py = str((app_root / "main.py").resolve())
+        relaunch_args = f'"{main_py}"'
+
+    if sys.platform == "win32":
+        script_path = tmp_dir / "apply_update.ps1"
+        ps_body = f"""
+$ErrorActionPreference = 'Stop'
+$pidToWait = {pid}
+$staged = {_ps_quote(str(staged_dir.resolve()))}
+$target = {_ps_quote(str(app_root))}
+$backup = {_ps_quote(str(backup_dir.resolve()))}
+$manifestPath = Join-Path $target '{MANIFEST_FILENAME}'
+$newVersion = {_ps_quote(new_version)}
+$relaunchExe = {_ps_quote(relaunch_exe)}
+$relaunchArgs = {_ps_quote(relaunch_args)}
+
+$protectedDirs = @('data', 'downloads')
+$protectedFiles = @('{PORTABLE_FLAG_NAME}', 'user_config.json')
+$protectedSuffixes = @('.sqlite', '.sqlite-wal', '.sqlite-shm', '.gdrive_part')
+
+function Test-Protected([string]$rel) {{
+    $n = $rel.Replace('\\', '/').TrimStart('./')
+    if ([string]::IsNullOrWhiteSpace($n)) {{ return $true }}
+    $first = ($n -split '/')[0].ToLower()
+    if ($protectedDirs -contains $first) {{ return $true }}
+    $base = [System.IO.Path]::GetFileName($n).ToLower()
+    if ($protectedFiles -contains $base) {{ return $true }}
+    foreach ($suf in $protectedSuffixes) {{
+        if ($base.EndsWith($suf)) {{ return $true }}
+    }}
+    return $false
+}}
+
+try {{
+    $proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
+    if ($proc) {{ $null = $proc.WaitForExit(30000) }}
+}} catch {{}}
+Start-Sleep -Milliseconds 600
+
+$oldFiles = @()
+if (Test-Path $manifestPath) {{
+    try {{
+        $m = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($m.files) {{ $oldFiles = @($m.files) }}
+    }} catch {{ $oldFiles = @() }}
+}}
+
+$stagedFiles = @{{}}
+Get-ChildItem -Path $staged -Recurse -File | ForEach-Object {{
+    $rel = $_.FullName.Substring($staged.Length).TrimStart('\\', '/').Replace('\\', '/')
+    if ($rel -ne '{MANIFEST_FILENAME}' -and -not (Test-Protected $rel)) {{
+        $stagedFiles[$rel] = $_.FullName
+    }}
+}}
+
+$toRemove = @()
+foreach ($old in $oldFiles) {{
+    $rel = $old.Replace('\\', '/').TrimStart('./')
+    if (-not $stagedFiles.ContainsKey($rel) -and -not (Test-Protected $rel)) {{
+        $toRemove += $rel
+    }}
+}}
+
+New-Item -ItemType Directory -Path $backup -Force | Out-Null
+$backedUp = @()
+$createdNew = @()
+
+try {{
+    foreach ($rel in ($stagedFiles.Keys + $toRemove | Select-Object -Unique)) {{
+        $dst = Join-Path $target ($rel.Replace('/', '\\'))
+        if (Test-Path $dst -PathType Leaf) {{
+            $bkp = Join-Path $backup ($rel.Replace('/', '\\'))
+            New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($bkp)) -Force | Out-Null
+            Copy-Item -Path $dst -Destination $bkp -Force
+            $backedUp += $rel
+        }}
+    }}
+
+    foreach ($rel in $stagedFiles.Keys) {{
+        $dst = Join-Path $target ($rel.Replace('/', '\\'))
+        $existed = Test-Path $dst -PathType Leaf
+        New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($dst)) -Force | Out-Null
+        Copy-Item -Path $stagedFiles[$rel] -Destination $dst -Force
+        if (-not $existed) {{ $createdNew += $rel }}
+    }}
+
+    foreach ($rel in $toRemove) {{
+        $dst = Join-Path $target ($rel.Replace('/', '\\'))
+        if (Test-Path $dst -PathType Leaf) {{
+            Remove-Item -Path $dst -Force
+            $parent = [System.IO.Path]::GetDirectoryName($dst)
+            while ($parent -and ($parent -ne $target) -and (Test-Path $parent)) {{
+                $children = Get-ChildItem -Path $parent -Force -ErrorAction SilentlyContinue
+                if (-not $children) {{
+                    Remove-Item -Path $parent -Force -ErrorAction SilentlyContinue
+                    $parent = [System.IO.Path]::GetDirectoryName($parent)
+                }} else {{ break }}
+            }}
+        }}
+    }}
+
+    $manifestObj = @{{ version = $newVersion; files = @($stagedFiles.Keys | Sort-Object) }}
+    $manifestObj | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
+}} catch {{
+    foreach ($rel in $createdNew) {{
+        $p = Join-Path $target ($rel.Replace('/', '\\'))
+        if (Test-Path $p) {{ Remove-Item -Path $p -Force -ErrorAction SilentlyContinue }}
+    }}
+    foreach ($rel in $backedUp) {{
+        $b = Join-Path $backup ($rel.Replace('/', '\\'))
+        $d = Join-Path $target ($rel.Replace('/', '\\'))
+        if (Test-Path $b) {{
+            New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($d)) -Force | Out-Null
+            Copy-Item -Path $b -Destination $d -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+    throw
+}}
+
+if ($relaunchArgs) {{
+    Start-Process -FilePath $relaunchExe -ArgumentList $relaunchArgs -WorkingDirectory $target
+}} else {{
+    Start-Process -FilePath $relaunchExe -WorkingDirectory $target
+}}
+Start-Sleep -Seconds 1
+Remove-Item -Path {_ps_quote(str(tmp_dir.resolve()))} -Recurse -Force -ErrorAction SilentlyContinue
+"""
+        script_path.write_text(ps_body, encoding="utf-8")
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        subprocess.Popen(
+            [
+                "powershell",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+            ],
+            creationflags=creationflags,
+            startupinfo=si,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        return
+
+    # macOS / Linux POSIX detached updater script (calls python-free file sync via cp/rm using staged list).
+    script_path = tmp_dir / "apply_update.sh"
+    old_list_file = tmp_dir / "old_files.txt"
+    new_list_file = tmp_dir / "new_files.txt"
+    remove_list_file = tmp_dir / "remove_files.txt"
+    manifest_src = staged_dir / MANIFEST_FILENAME
+
+    old_files: set[str] = set()
+    old_manifest = app_root / MANIFEST_FILENAME
+    if old_manifest.exists():
+        try:
+            old_data = json.loads(old_manifest.read_text(encoding="utf-8"))
+            old_files = {
+                str(f).replace("\\", "/").lstrip("./")
+                for f in old_data.get("files", [])
+                if not is_protected_rel_path(str(f))
+            }
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    new_files = sorted(
+        p.relative_to(staged_dir).as_posix()
+        for p in staged_dir.rglob("*")
+        if p.is_file()
+        and p.relative_to(staged_dir).as_posix() != MANIFEST_FILENAME
+        and not is_protected_rel_path(p.relative_to(staged_dir).as_posix())
+    )
+    new_set = set(new_files)
+    remove_files = sorted(f for f in old_files if f not in new_set and not is_protected_rel_path(f))
+
+    old_list_file.write_text("\n".join(sorted(old_files)) + "\n", encoding="utf-8")
+    new_list_file.write_text("\n".join(new_files) + "\n", encoding="utf-8")
+    remove_list_file.write_text("\n".join(remove_files) + "\n", encoding="utf-8")
+    new_manifest_tmp = tmp_dir / "new_manifest.json"
+    new_manifest_tmp.write_text(json.dumps({"version": new_version, "files": new_files}, indent=2), encoding="utf-8")
+
+    if sys.platform == "darwin" and relaunch_exe.endswith("/Contents/MacOS/" + Path(relaunch_exe).name):
+        bundle = str(Path(relaunch_exe).parents[2])
+        relaunch_cmd = f'open "{bundle}"'
+    elif relaunch_args:
+        relaunch_cmd = f'"{relaunch_exe}" {relaunch_args} &'
+    else:
+        relaunch_cmd = f'"{relaunch_exe}" &'
+
+    sh_body = f"""#!/bin/sh
+PID={pid}
+STAGED="{staged_dir.resolve()}"
+TARGET="{app_root}"
+TMP="{tmp_dir.resolve()}"
+BACKUP="$TMP/backup"
+mkdir -p "$BACKUP"
+
+i=0
+while kill -0 "$PID" 2>/dev/null && [ $i -lt 60 ]; do
+  sleep 0.5
+  i=$((i + 1))
+done
+sleep 0.5
+
+rollback() {{
+  if [ -d "$BACKUP" ]; then
+    (cd "$BACKUP" && find . -type f) | while IFS= read -r rel; do
+      rel="${{rel#./}}"
+      mkdir -p "$TARGET/$(dirname "$rel")"
+      cp -p "$BACKUP/$rel" "$TARGET/$rel" 2>/dev/null || true
+    done
+  fi
+  rm -rf "$TMP"
+  exit 1
+}}
+
+trap rollback ERR 2>/dev/null || true
+
+# Backup files to be overwritten or removed
+for listf in "{new_list_file}" "{remove_list_file}"; do
+  while IFS= read -r rel; do
+    [ -z "$rel" ] && continue
+    if [ -f "$TARGET/$rel" ]; then
+      mkdir -p "$BACKUP/$(dirname "$rel")"
+      cp -p "$TARGET/$rel" "$BACKUP/$rel" || rollback
+    fi
+  done < "$listf"
+done
+
+# Add and overwrite files
+while IFS= read -r rel; do
+  [ -z "$rel" ] && continue
+  mkdir -p "$TARGET/$(dirname "$rel")" || rollback
+  cp -p "$STAGED/$rel" "$TARGET/$rel" || rollback
+done < "{new_list_file}"
+
+# Remove obsolete app files
+while IFS= read -r rel; do
+  [ -z "$rel" ] && continue
+  rm -f "$TARGET/$rel"
+  rmdir -p "$(dirname "$TARGET/$rel")" 2>/dev/null || true
+done < "{remove_list_file}"
+
+cp -f "{new_manifest_tmp}" "$TARGET/{MANIFEST_FILENAME}" || rollback
+{relaunch_cmd}
+sleep 1
+rm -rf "$TMP"
+"""
+    script_path.write_text(sh_body, encoding="utf-8")
+    script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
+    subprocess.Popen(["sh", str(script_path)], close_fds=True, start_new_session=True)
