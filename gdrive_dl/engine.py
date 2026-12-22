@@ -1123,7 +1123,14 @@ class DownloadEngine:
             self._log("OK", msg)
             return "completed", msg
 
-        self._log("INFO", f"Starting sequential download of {len(queue_items)} item(s)...")
+        # Keep the visible counter anchored to the complete indexed file list.  A
+        # resumed run therefore starts at (for example) 51 of 100, not 1 of 50.
+        total_items = len(all_items)
+        item_positions = {it.item_uid: pos for pos, it in enumerate(all_items, start=1)}
+        self._log(
+            "INFO",
+            f"Continuing sequential download: {len(queue_items)} of {total_items} item(s) need work.",
+        )
 
         def _on_progress(
             item: DownloadItem,
@@ -1153,16 +1160,19 @@ class DownloadEngine:
         )
 
         consecutive_net_failures = 0
-        for idx, item in enumerate(queue_items, start=1):
+        for queue_idx, item in enumerate(queue_items, start=1):
             if self.stop_event.is_set():
                 raise DownloadCancelledError()
             if self.pause_event.is_set():
                 raise DownloadPausedError()
 
+            overall_index = item_positions.get(item.item_uid, queue_idx)
             self._emit(
                 "item_started",
-                index=idx,
-                total_queue=len(queue_items),
+                index=overall_index,
+                total_queue=total_items,
+                queue_index=queue_idx,
+                queue_total=len(queue_items),
                 item_uid=item.item_uid,
                 name=item.local_rel_path or item.name,
             )
@@ -1176,7 +1186,7 @@ class DownloadEngine:
                 if consecutive_net_failures >= settings.stop_on_consecutive_network_errors:
                     msg = (
                         f"Paused after {consecutive_net_failures} consecutive failures. "
-                        "Check your internet connection and click Start / Resume."
+                        "Check your internet connection, then click Download Files to continue."
                     )
                     self._log("ERROR", msg)
                     return "paused_errors", msg
@@ -1184,7 +1194,7 @@ class DownloadEngine:
                 consecutive_net_failures = 0
 
             # Gentle spacing between files to avoid Google rate limits.
-            if idx < len(queue_items) and settings.delay_between_files > 0:
+            if queue_idx < len(queue_items) and settings.delay_between_files > 0:
                 _interruptible_wait(
                     settings.delay_between_files, self.stop_event, self.pause_event
                 )

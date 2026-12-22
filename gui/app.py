@@ -1238,17 +1238,14 @@ class GdriveDownloaderApp:
         self._access_warn_inner: Optional[tk.Frame] = None
         self._access_warn_label: Optional[tk.Label] = None
         self._s2_hdr: Optional[ttk.Frame] = None
-        # Smart resume & interruption detection state.
+        # Smart progress detection state (informational banner only).
         self._smart_banner_frame: Optional[tk.Frame] = None
         self._smart_banner_inner: Optional[tk.Frame] = None
         self._smart_banner_label: Optional[tk.Label] = None
         self._smart_banner_var = tk.StringVar(value="")
         self._smart_banner_visible = False
-        self._smart_banner_action = None
-        self._smart_banner_btn: Optional[ttk.Button] = None
         self._smart_dismissed_key: Optional[str] = None
         self._current_smart_banner_key = ""
-        self._smart_primary_mode = "scan_and_download"
         self._last_task_info: dict[str, object] = {}
         self._waiting_for_network = False
         self._net_retry_after_id: Optional[str] = None
@@ -1450,22 +1447,7 @@ class GdriveDownloaderApp:
             anchor="w",
             wraplength=540,
         )
-        self._smart_banner_label.pack(side="left", fill="x", expand=True, padx=(0, 10))
-        smart_btns = ttk.Frame(self._smart_banner_inner, style="Card.TFrame")
-        smart_btns.pack(side="right", anchor="n")
-        self._smart_banner_btn = ttk.Button(
-            smart_btns,
-            text="Resume Now",
-            style="Accent.TButton",
-            command=self._on_smart_banner_action,
-        )
-        self._smart_banner_btn.pack(side="left")
-        ttk.Button(
-            smart_btns,
-            text="Dismiss",
-            style="Small.TButton",
-            command=self._on_dismiss_smart_banner,
-        ).pack(side="left", padx=(5, 0))
+        self._smart_banner_label.pack(side="left", fill="x", expand=True)
 
         # Primary Action Bar — crisp discoverable buttons
         action_row = ttk.Frame(self.body, style="App.TFrame")
@@ -2295,54 +2277,17 @@ class GdriveDownloaderApp:
         if self._smart_banner_visible and self._smart_banner_frame is not None:
             self._smart_banner_frame.pack_forget()
             self._smart_banner_visible = False
-        self._smart_banner_action = None
         self._smart_banner_var.set("")
 
-    def _show_smart_banner(
-        self,
-        key: str,
-        text: str,
-        *,
-        btn_text: Optional[str] = None,
-        action=None,
-    ) -> None:
+    def _show_smart_banner(self, key: str, text: str) -> None:
+        """Show informational banner about saved progress. No action buttons - user clicks Download Files."""
         if self._smart_dismissed_key == key or self._smart_banner_frame is None:
             self._hide_smart_banner()
             return
         self._smart_banner_var.set(text)
-        self._smart_banner_action = action
-        if self._smart_banner_btn is not None:
-            if btn_text and action is not None:
-                self._smart_banner_btn.configure(text=btn_text)
-                if self._smart_banner_btn.winfo_manager() != "pack":
-                    self._smart_banner_btn.pack(side="left")
-            else:
-                # Use the geometry manager, not ismapped(): an unmapped parent can hide a
-                # still-packed button, which made Resume appear on already-complete tasks.
-                self._smart_banner_btn.pack_forget()
         if not self._smart_banner_visible:
             self._smart_banner_frame.pack(fill="x", pady=(6, 0))
             self._smart_banner_visible = True
-
-    def _on_smart_banner_action(self) -> None:
-        fn = self._smart_banner_action
-        if callable(fn):
-            fn()
-
-    def _on_dismiss_smart_banner(self) -> None:
-        self._smart_dismissed_key = self._current_smart_banner_key
-        self._hide_smart_banner()
-
-    def _switch_and_resume(self, target_dir: str) -> None:
-        if not target_dir or not os.path.isdir(target_dir):
-            self.toast.show("That folder is no longer available")
-            return
-        self._cancel_net_retry()
-        self._smart_dismissed_key = None
-        self.dest_var.set(os.path.normpath(target_dir))
-        self._persist_settings()
-        self._check_existing_session(load_items=True)
-        self._start_run("resume")
 
     def _format_bytes_pair(self, done_b: int, total_b: int) -> str:
         if total_b > 0:
@@ -2401,7 +2346,6 @@ class GdriveDownloaderApp:
         parsed, _ = parse_urls_from_text(raw_urls) if raw_urls else ([], [])
         pasted_ids = [p.item_id for p in parsed]
         if parsed and has_state_db(dest) and self._has_current_preview():
-            self._smart_primary_mode = "download_preview"
             self._current_smart_banner_key = f"preview:{dest}:{','.join(pasted_ids)}"
             self._hide_smart_banner()
             return
@@ -2425,14 +2369,7 @@ class GdriveDownloaderApp:
                 total_left = sum(int(r["left"]) for _, r in matched)
                 total_failed = sum(int(r["failed"]) for _, r in matched)
                 any_interrupted = any(bool(r["has_interrupted"]) for _, r in matched)
-                if not unmatched and total_left > 0:
-                    self._smart_primary_mode = "resume"
-                elif unmatched and total_left > 0:
-                    self._smart_primary_mode = "scan_and_download"
-                elif not unmatched and total_failed > 0:
-                    self._smart_primary_mode = "retry_failed"
-                else:
-                    self._smart_primary_mode = "scan_and_download"
+
 
                 key = f"urls:{dest}:{','.join(sorted(set(pasted_ids)))}:{total_left}:{total_failed}:{int(info.get('done', 0))}"
                 self._current_smart_banner_key = key
@@ -2451,16 +2388,12 @@ class GdriveDownloaderApp:
                         self._show_smart_banner(
                             key,
                             f"{prefix}: {rec['done']} of {rec['total']} saved{bp_txt} — {rec['left']} left{part_note}.",
-                            btn_text="Resume Now",
-                            action=lambda: self._start_run("resume"),
                         )
                     elif int(rec["failed"]) > 0:
                         self._show_smart_banner(
                             key,
                             f"⚠ Previously stopped with {rec['failed']} failed file(s): "
                             f"{rec['done']} of {rec['total']} saved{bp_txt}.",
-                            btn_text="Retry Failed",
-                            action=lambda: self._start_run("retry_failed"),
                         )
                     else:
                         self._hide_smart_banner()
@@ -2501,8 +2434,6 @@ class GdriveDownloaderApp:
                         self._show_smart_banner(
                             key,
                             "\n".join(lines),
-                            btn_text="Resume & Add New",
-                            action=lambda: self._start_run("scan_and_download"),
                         )
                     elif total_failed > 0:
                         self._show_smart_banner(
@@ -2515,7 +2446,6 @@ class GdriveDownloaderApp:
                 return
 
             # Not found in current folder -> check remembered recent folders!
-            self._smart_primary_mode = "scan_and_download"
             other = self._find_other_saved_task(dest, item_ids=pasted_ids)
             if other is not None:
                 other_dir, other_info = other
@@ -2528,8 +2458,6 @@ class GdriveDownloaderApp:
                         key,
                         f"↻ Saved progress found in another folder:\n{other_dir}\n"
                         f"{other_info['done']} of {other_info['total']} saved{bp_txt} — {other_info['left']} left.",
-                        btn_text="Switch & Resume",
-                        action=lambda d=other_dir: self._switch_and_resume(d),
                     )
                 else:
                     self._show_smart_banner(
@@ -2560,7 +2488,6 @@ class GdriveDownloaderApp:
         done = int(info.get("done", 0) or 0)
         total = int(info.get("total", 0) or 0)
         if info.get("has_db") and left > 0:
-            self._smart_primary_mode = "resume"
             bp = self._format_bytes_pair(int(info["bytes_done"]), int(info["bytes_total_known"]))
             bp_txt = f" ({bp})" if bp else ""
             prefix = (
@@ -2578,24 +2505,18 @@ class GdriveDownloaderApp:
             self._show_smart_banner(
                 key,
                 f"{prefix}: {done} of {total} saved{bp_txt} — {left} left{part_note}.",
-                btn_text="Resume Now",
-                action=lambda: self._start_run("resume"),
             )
             return
 
         if info.get("has_db") and failed > 0:
-            self._smart_primary_mode = "retry_failed"
             key = f"dest_fail:{dest}:{done}:{failed}"
             self._current_smart_banner_key = key
             self._show_smart_banner(
                 key,
-                f"⚠ Previous run stopped with {failed} failed file(s) ({done} of {total} saved).",
-                btn_text="Retry Failed",
-                action=lambda: self._start_run("retry_failed"),
+                f"⚠ Previous run stopped with {failed} failed file(s) ({done} of {total} saved). Click Download Files to retry.",
             )
             return
 
-        self._smart_primary_mode = "scan_and_download"
         if int(info.get("orphan_parts", 0) or 0) > 0:
             key = f"orphan:{dest}:{info['orphan_parts']}"
             self._current_smart_banner_key = key
@@ -2618,8 +2539,6 @@ class GdriveDownloaderApp:
                 key,
                 f"⚡ Interrupted download found in another folder:\n{other_dir}\n"
                 f"{other_info['done']} of {other_info['total']} saved{bp_txt} — {other_info['left']} left.",
-                btn_text="Switch & Resume",
-                action=lambda d=other_dir: self._switch_and_resume(d),
             )
             return
 
@@ -3250,27 +3169,17 @@ class GdriveDownloaderApp:
         if raw_text and has_state_db(dest) and self._has_current_preview():
             self._start_run("download_preview")
             return
-        if self._smart_primary_mode == "resume" and has_state_db(dest):
+        # One beginner-friendly entry point: Download Files always performs the
+        # normal reconciliation/resume flow automatically.  Users do not need to
+        # choose a separate Resume or Retry action.
+        if raw_text:
+            self._start_run("scan_and_download")
+            return
+        if has_state_db(dest):
             self._start_run("resume")
             return
-        if self._smart_primary_mode == "retry_failed" and has_state_db(dest):
-            self._start_run("retry_failed")
-            return
-        if not raw_text and has_state_db(dest):
-            store = StateStore(dest)
-            try:
-                summary = store.get_summary()
-            finally:
-                store.close()
-            if summary.get("pending", 0) + summary.get("paused", 0) + summary.get("downloading", 0) > 0:
-                self._start_run("resume")
-                return
-            if summary.get("failed", 0) + summary.get("quota_exceeded", 0) > 0:
-                self._start_run("retry_failed")
-                return
-            self.toast.show("✓ Everything in this folder is already saved")
-            return
-        self._start_run("scan_and_download")
+        self.toast.show("⚠ Paste a Google Drive link in Step 1 first")
+        self.url_text.focus_set()
 
     def _start_run(self, mode: str) -> None:
         if self.engine.is_running:
@@ -3431,18 +3340,6 @@ class GdriveDownloaderApp:
 
     def _update_buttons(self) -> None:
         running = self.engine.is_running
-        dest = self.dest_var.get().strip()
-        has_db = has_state_db(dest)
-        has_urls = bool(self._get_url_text())
-        left = (
-            self._summary.get("pending", 0)
-            + self._summary.get("paused", 0)
-            + self._summary.get("downloading", 0)
-        )
-        attn = (
-            self._summary.get("failed", 0)
-            + self._summary.get("quota_exceeded", 0)
-        )
 
         if running:
             self.btn_primary.configure(text="Pause", state="normal")
@@ -3457,28 +3354,7 @@ class GdriveDownloaderApp:
             if not self.btn_preview.winfo_ismapped():
                 self.btn_preview.pack(side="left", after=self.btn_primary)
             self.btn_preview.configure(state="normal")
-            if has_db and self._has_current_preview():
-                self.btn_primary.configure(text="Download Files", state="normal")
-            elif self._smart_primary_mode == "resume" and has_db and left > 0:
-                self.btn_primary.configure(text=f"Resume ({left} left)", state="normal")
-            elif self._smart_primary_mode == "retry_failed" and has_db and attn > 0:
-                self.btn_primary.configure(text=f"Retry ({attn} failed)", state="normal")
-            elif has_urls and has_db and left > 0:
-                self.btn_primary.configure(text="Resume & Add New", state="normal")
-            elif not has_urls and has_db and left > 0:
-                self.btn_primary.configure(text=f"Resume ({left} left)", state="normal")
-            elif not has_urls and has_db and attn > 0:
-                self.btn_primary.configure(text=f"Retry ({attn} failed)", state="normal")
-            else:
-                self.btn_primary.configure(text="Download Files", state="normal")
-
-        # Show inline Retry button right beside filter pills when issues exist.
-        if not running and attn > 0:
-            if not self.btn_retry_inline.winfo_ismapped():
-                self.btn_retry_inline.pack(side="left", padx=(8, 0))
-            self.btn_retry_inline.configure(text=f"Retry ({attn})")
-        elif self.btn_retry_inline.winfo_ismapped():
-            self.btn_retry_inline.pack_forget()
+            self.btn_primary.configure(text="Download Files", state="normal")
 
         self.btn_settings.configure(state="disabled" if running else "normal")
         self._update_inspector()
