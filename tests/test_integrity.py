@@ -14,7 +14,11 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
-from gdrive_dl.downloader import FileDownloader
+from gdrive_dl.downloader import (
+    FileDownloader,
+    _complete_range_size,
+    _require_identity_encoding,
+)
 from gdrive_dl.drive_client import DriveClient
 from gdrive_dl.engine import DownloadEngine
 from gdrive_dl.integrity import (
@@ -33,6 +37,7 @@ from gdrive_dl.models import (
     ItemStatus,
     ConflictPolicy,
     STATE_DB_NAME,
+    TransientNetworkError,
 )
 from gdrive_dl.path_utils import get_part_path
 from gdrive_dl.state_store import SCHEMA_VERSION, StateStore
@@ -79,6 +84,28 @@ class TestIntegrityHelpers(unittest.TestCase):
             md5_hex, sha_hex = compute_file_hashes(p, need_md5=True, need_sha256=True)
             self.assertEqual(md5_hex, hashlib.md5(data).hexdigest())
             self.assertEqual(sha_hex, hashlib.sha256(data).hexdigest())
+
+    def test_binary_range_validation_requires_exact_complete_suffix(self):
+        self.assertEqual(_complete_range_size("bytes 0-9/10", 10, 0, 10), 10)
+        self.assertEqual(_complete_range_size("bytes 4-9/10", 6, 4, 10), 10)
+        self.assertEqual(_complete_range_size("bytes 4-9/*", 6, 4, 10), 10)
+        for header, length, start, expected in (
+            ("bytes 0-8/10", 9, 0, 10),  # incomplete suffix
+            ("bytes 3-9/10", 7, 4, 10),  # wrong starting byte
+            ("bytes 4-9/10", 5, 4, 10),  # inconsistent Content-Length
+            ("bytes 4-9/11", 7, 4, 10),  # changed remote size
+            ("bytes 4-9/*", 6, 4, None),  # cannot prove EOF
+        ):
+            with self.subTest(header=header):
+                with self.assertRaises(TransientNetworkError):
+                    _complete_range_size(header, length, start, expected)
+
+    def test_binary_transfer_rejects_compressed_http_representation(self):
+        class ResponseStub:
+            headers = {"Content-Encoding": "gzip"}
+
+        with self.assertRaises(TransientNetworkError):
+            _require_identity_encoding(ResponseStub(), "archive.bin")  # type: ignore[arg-type]
 
     def test_block_hash_tracker_detects_flipped_byte_and_truncation(self):
         with tempfile.TemporaryDirectory() as tmp:

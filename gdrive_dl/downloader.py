@@ -113,6 +113,37 @@ def _is_strong_etag(etag: Optional[str]) -> bool:
     return bool(etag) and not etag.strip().startswith("W/")
 
 
+def _require_identity_encoding(resp: requests.Response, item_name: str) -> None:
+    """Reject transparent HTTP compression: byte ranges must map to on-disk bytes exactly."""
+    encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+    if encoding not in ("", "identity"):
+        raise TransientNetworkError(
+            f"Server returned {encoding!r}-encoded bytes for '{item_name}'; refusing a potentially unsafe binary transfer."
+        )
+
+
+def _complete_range_size(
+    content_range: Optional[str],
+    content_length: Optional[int],
+    requested_start: int,
+    expected_size: Optional[int],
+) -> int:
+    """Validate that a 206 response contains exactly the requested suffix through EOF."""
+    start, end, total = parse_content_range(content_range)
+    if start != requested_start or end is None or end < start:
+        raise TransientNetworkError("Server returned an invalid Content-Range for a binary download.")
+    range_length = end - start + 1
+    if content_length is not None and content_length != range_length:
+        raise TransientNetworkError("Content-Length does not match the returned byte range.")
+
+    full_size = total if total is not None else expected_size
+    if full_size is None or full_size <= 0 or end != full_size - 1:
+        raise TransientNetworkError("Server returned an incomplete or unverifiable byte range.")
+    if expected_size is not None and total is not None and expected_size != total:
+        raise TransientNetworkError("Remote file size changed while resuming the download.")
+    return full_size
+
+
 def _check_control(stop_event: threading.Event, pause_event: threading.Event) -> None:
     if stop_event.is_set():
         raise DownloadCancelledError("Stopped by user")
@@ -531,6 +562,8 @@ class FileDownloader:
                 )
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 has_attach = "attachment" in (resp.headers.get("Content-Disposition") or "").lower()
+                if (resp.headers.get("Content-Encoding") or "").strip().lower() not in ("", "identity"):
+                    continue
                 if resp.status_code == 200 and "text/html" in ctype and not has_attach:
                     raw_html = resp.raw.read(_MAX_HTML_INSPECT_BYTES, decode_content=True) if resp.raw else b""
                     html = raw_html.decode(resp.encoding or "utf-8", errors="replace")
@@ -554,7 +587,7 @@ class FileDownloader:
                 if saved_etag and r_etag and saved_etag.strip() != r_etag.strip():
                     return None
                 r_start, r_end, r_total = parse_content_range(resp.headers.get("Content-Range"))
-                if r_start != start or (r_end is not None and r_end != end):
+                if r_start != start or r_end != end:
                     continue
                 if r_total is not None and item.expected_size is not None and r_total != item.expected_size:
                     return None
@@ -833,6 +866,8 @@ class FileDownloader:
                 )
                 return self._retry_from_zero(item)
 
+            _require_identity_encoding(resp, item.name)
+
             # Possibly refine filename for standalone files.
             _, final_path = self._maybe_update_filename_from_response(item, resp)
             part_path = get_part_path(final_path)
@@ -850,30 +885,27 @@ class FileDownloader:
             if resp.status_code == 206 and not is_export and resume_offset > 0:
                 start, _, range_total = parse_content_range(resp.headers.get("Content-Range"))
                 etag_changed = bool(item.etag and etag and item.etag.strip() != etag.strip())
-                if (
-                    not etag_changed
-                    and start == resume_offset
-                    and (
-                        range_total is None
-                        or item.expected_size is None
-                        or range_total == item.expected_size
-                        or item.expected_size == 0
+                try:
+                    resumed_size = _complete_range_size(
+                        resp.headers.get("Content-Range"),
+                        content_length,
+                        resume_offset,
+                        item.expected_size,
                     )
-                ):
+                except TransientNetworkError:
+                    resumed_size = None
+                if not etag_changed and resumed_size is not None:
                     mode = "r+b"
                     written = resume_offset
-                    if range_total is not None:
-                        total_size = range_total
-                    elif content_length is not None:
-                        total_size = resume_offset + content_length
+                    total_size = resumed_size
                     self._log(
                         "INFO",
                         f"Resuming '{item.name}' from {format_bytes(resume_offset)}"
                         + (f" / {format_bytes(total_size)}" if total_size else ""),
                     )
                 else:
-                    # Server returned unexpected range or remote file changed (ETag/size) -> restart from 0!
-                    reason = "ETag changed remotely" if etag_changed else f"start={start}, total={range_total}"
+                    # A changed validator, malformed range, or partial suffix must never be appended.
+                    reason = "ETag changed remotely" if etag_changed else f"invalid range (start={start}, total={range_total})"
                     self._log(
                         "WARN",
                         f"Resume mismatch for '{item.name}' ({reason}); restarting cleanly.",
@@ -892,6 +924,11 @@ class FileDownloader:
                     item.etag = None
                     item.part_blocks_json = None
                     return self._retry_from_zero(item)
+            elif resp.status_code == 206:
+                # A range response to a fresh request is only safe if it proves the whole object was returned.
+                total_size = _complete_range_size(
+                    resp.headers.get("Content-Range"), content_length, 0, item.expected_size
+                )
             else:
                 # 200 OK: full stream from byte 0.
                 if content_length is not None:
@@ -1132,13 +1169,22 @@ class FileDownloader:
         try:
             if resp.status_code == 416:
                 raise TransientNetworkError(f"Server returned HTTP 416 even from byte 0 for '{item.name}'.")
+            _require_identity_encoding(resp, item.name)
             _, final_path = self._maybe_update_filename_from_response(item, resp)
             part_path = get_part_path(final_path)
             content_encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
             raw_cl = resp.headers.get("Content-Length")
-            total_size = int(raw_cl) if (raw_cl and raw_cl.isdigit() and content_encoding in ("", "identity")) else None
+            content_length = int(raw_cl) if (raw_cl and raw_cl.isdigit() and content_encoding in ("", "identity")) else None
+            if resp.status_code == 206:
+                total_size = _complete_range_size(
+                    resp.headers.get("Content-Range"), content_length, 0, item.expected_size
+                )
+            else:
+                total_size = content_length
             etag = resp.headers.get("ETag")
             if total_size is not None:
+                item.expected_size = total_size
+                self.store.update_item(item.item_uid, expected_size=total_size)
                 self._check_disk_space(total_size)
 
             written = 0

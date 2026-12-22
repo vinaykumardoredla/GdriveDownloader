@@ -34,3 +34,11 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Local tooling caches and environment files (not part of this Python project)
+/.gemini/
+/AppData/
+/Microsoft/
+/node-gyp/
+/npm/
+/npm-cache/
