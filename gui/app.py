@@ -16,12 +16,13 @@ from typing import Optional
 import webbrowser
 
 from gdrive_dl.app_info import (
+    get_data_dir,
     get_release_info,
     is_portable_mode,
     normalize_repo_slug,
 )
 from gdrive_dl.drive_client import DriveClient
-from gdrive_dl.engine import DownloadEngine, clear_session, export_report
+from gdrive_dl.engine import DownloadEngine, export_report
 from gdrive_dl.integrity import detect_hardware_profile
 from gdrive_dl.models import (
     AppSettings,
@@ -1601,31 +1602,10 @@ class GdriveDownloaderApp:
             action_row, text="Cancel", style="Control.TButton", command=self._on_cancel_session
         )
 
-        self.more_btn = ttk.Menubutton(action_row, text="More ▾", style="Menu.TMenubutton")
-        self.more_menu = tk.Menu(self.more_btn, tearoff=0)
-        self._tk_menus.append(self.more_menu)
-        self._lbl_retry = "Retry Failed / Daily-Limit Files"
-        self._lbl_verify = "Verify & Repair Downloaded Files"
-        self._lbl_clear_session = "Clear Queue (Keep Saved Files)"
-        self._lbl_report = "Export Summary Report…"
-        self.more_menu.add_command(label="Open Previous Download Folder…", command=self._on_load_session)
-        self.more_menu.add_command(label=self._lbl_verify, command=lambda: self._start_run("verify_and_repair"))
-        self.more_menu.add_command(label=self._lbl_retry, command=lambda: self._start_run("retry_failed"))
-        self.more_menu.add_command(label=self._lbl_clear_session, command=self._on_clear_session)
-        self.more_menu.add_command(label=self._lbl_report, command=self._on_export_report)
-        self.more_menu.add_separator()
-        self.more_menu.add_command(label="Check for Updates…", command=self._on_check_updates_click)
-        self.more_menu.add_separator()
-        menu_sc_label = "Add to Start Menu" if sys.platform == "win32" else "Add to App List"
-        self.more_menu.add_command(label="Add Desktop Shortcut", command=self._quick_add_desktop_sc)
-        self.more_menu.add_command(label=menu_sc_label, command=self._quick_add_start_sc)
-        self.more_btn["menu"] = self.more_menu
-        self.more_btn.pack(side="right")
-
         self.btn_toggle_details = ttk.Button(
             action_row, text="Hide Files", style="Secondary.TButton", command=self._on_toggle_details
         )
-        self.btn_toggle_details.pack(side="right", padx=(0, 8))
+        self.btn_toggle_details.pack(side="right")
 
         # Progress Card (always easy to read at a glance)
         pg_outer, pg_card = self._make_card(self.body, padding=12)
@@ -3041,48 +3021,6 @@ class GdriveDownloaderApp:
         if errors:
             messagebox.showwarning("Shortcut Warning", "\n".join(errors), parent=self.root)
 
-    def _quick_add_desktop_sc(self) -> None:
-        try:
-            path = create_desktop_shortcut()
-            self._last_sc_fingerprint = get_shortcut_fingerprint()
-            self._append_log("OK", f"Created Desktop shortcut: {path}")
-            self.toast.show("✓ Desktop shortcut added")
-        except Exception as exc:
-            messagebox.showerror("Shortcut Error", str(exc), parent=self.root)
-
-    def _quick_add_start_sc(self) -> None:
-        try:
-            path = create_start_menu_shortcut()
-            self._last_sc_fingerprint = get_shortcut_fingerprint()
-            self._append_log("OK", f"Created Start Menu / App List entry: {path}")
-            where = "Start Menu" if sys.platform == "win32" else "App List"
-            self.toast.show(f"✓ Added to {where}")
-        except Exception as exc:
-            messagebox.showerror("Shortcut Error", str(exc), parent=self.root)
-
-    def _on_load_session(self) -> None:
-        if self.engine.is_running:
-            self.toast.show("Pause the active download first")
-            return
-        dest = self.dest_var.get().strip()
-        chosen = filedialog.askdirectory(
-            title="Choose a Folder With a Previous Download",
-            initialdir=dest if os.path.isdir(dest) else os.path.expanduser("~"),
-        )
-        if not chosen:
-            return
-        self.dest_var.set(os.path.normpath(chosen))
-        if not has_state_db(chosen):
-            messagebox.showinfo(
-                "No Previous Download Found",
-                "That folder doesn't have saved progress from this app yet.\n"
-                "Paste a Google Drive link above and click Download Files to start.",
-                parent=self.root,
-            )
-            return
-        self._check_existing_session(load_items=True)
-        self.toast.show("✓ Loaded previous session")
-
     def _on_paste_urls(self) -> None:
         try:
             clip = self.root.clipboard_get()
@@ -3528,49 +3466,6 @@ class GdriveDownloaderApp:
         self.btn_primary.configure(state="disabled")
         self.btn_cancel.configure(state="disabled")
 
-    def _on_clear_session(self) -> None:
-        if self.engine.is_running:
-            return
-        dest = self.dest_var.get().strip()
-        if not has_state_db(dest):
-            return
-        ok = messagebox.askyesno(
-            "Clear Queue?",
-            "Clear the saved queue list and remove unfinished temp files (.gdrive_part)?\n\n"
-            "Your already downloaded files will NOT be deleted.",
-            parent=self.root,
-        )
-        if not ok:
-            return
-        stats = clear_session(dest, remove_part_files=True)
-        self._apply_snapshot([], {})
-        self.phase_var.set("Ready — paste a link to begin")
-        self.current_file_var.set("")
-        self.speed_eta_var.set("")
-        self.file_pb.configure(value=0.0)
-        self._check_existing_session(load_items=False)
-        self.toast.show(f"✓ Cleared queue ({stats['removed_parts']} temp file(s) removed)")
-
-    def _on_export_report(self) -> None:
-        dest = self.dest_var.get().strip()
-        if not has_state_db(dest):
-            self.toast.show("Scan or download a folder first")
-            return
-        path = filedialog.asksaveasfilename(
-            title="Export Summary Report",
-            defaultextension=".csv",
-            initialfile="gdrive_download_report.csv",
-            filetypes=[("Excel-friendly CSV", "*.csv"), ("JSON file", "*.json")],
-        )
-        if not path:
-            return
-        try:
-            count = export_report(dest, path)
-            self._append_log("OK", f"Saved report ({count} items) to {path}")
-            self.toast.show(f"✓ Exported report ({count} items)")
-        except OSError as exc:
-            messagebox.showerror("Could Not Save Report", str(exc), parent=self.root)
-
     def _on_copy_log(self) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(self.log_text.get("1.0", "end-1c"))
@@ -3647,17 +3542,6 @@ class GdriveDownloaderApp:
             self.btn_retry_inline.pack_forget()
 
         self.btn_settings.configure(state="disabled" if running else "normal")
-        self.more_btn.configure(state="disabled" if running else "normal")
-        for label, enabled in (
-            (self._lbl_verify, has_db and not running),
-            (self._lbl_retry, has_db and not running),
-            (self._lbl_clear_session, has_db and not running),
-            (self._lbl_report, has_db),
-        ):
-            try:
-                self.more_menu.entryconfigure(label, state="normal" if enabled else "disabled")
-            except tk.TclError:
-                pass
         self._update_inspector()
 
     def _stop_indeterminate_pb(self) -> None:
@@ -3819,6 +3703,15 @@ class GdriveDownloaderApp:
                 self.current_file_var.set("Click Open Folder above to view your files.")
             elif message:
                 self.current_file_var.set(message)
+            if outcome in ("completed", "verify_complete", "paused_errors") and s.get("total", 0) > 0:
+                dest_now = self.dest_var.get().strip()
+                if dest_now and has_state_db(dest_now):
+                    try:
+                        report_path = str(get_data_dir() / "last_report.csv")
+                        export_report(dest_now, report_path)
+                        self._append_log("INFO", f"Auto-saved summary report: {report_path}")
+                    except OSError:
+                        pass
             self._check_existing_session(load_items=False)
             self._update_buttons()
             if outcome == "paused_errors" and self.settings.auto_resume_on_reconnect and not self._closing:

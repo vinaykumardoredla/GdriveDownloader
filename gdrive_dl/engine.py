@@ -306,6 +306,20 @@ class DownloadEngine:
                 reset_n = store.reset_statuses_for_retry()
                 self._log("INFO", f"Queued {reset_n} previously failed/quota/paused item(s) for retry.")
                 self._emit_snapshot(store)
+            elif mode == "resume":
+                retry_n = store.reset_statuses_for_retry(statuses=[ItemStatus.FAILED])
+                if retry_n:
+                    self._log("INFO", f"Auto-retrying {retry_n} previously failed file(s).")
+
+            had_interruption = recovered > 0
+            if (
+                not had_interruption
+                and mode in ("resume", "scan_and_download")
+                and settings.verify_integrity
+                and settings.auto_repair_corrupt
+            ):
+                prior_items = store.get_items(root_ids=root_ids_filter)
+                had_interruption = any(it.integrity_status == "corrupt" for it in prior_items)
 
             # Reconcile manifest against actual local files before deciding what to download.
             self._emit("state", phase="reconciling")
@@ -384,6 +398,28 @@ class DownloadEngine:
                     f"Auto-repairing {broken} damaged/missing file(s) ({verify_summary['corrupt']} corrupt, "
                     f"{verify_summary['missing']} missing)...",
                 )
+            elif (
+                mode in ("resume", "scan_and_download")
+                and settings.verify_integrity
+                and settings.auto_repair_corrupt
+                and (
+                    had_interruption
+                    or reconcile_stats.get("resumable_part", 0) > 0
+                    or reconcile_stats.get("requeued_missing", 0) > 0
+                    or reconcile_stats.get("requeued_mismatch", 0) > 0
+                )
+            ):
+                scope_ids = None if mode == "resume" else root_ids_filter
+                if store.get_items(statuses=[ItemStatus.DONE], root_ids=scope_ids):
+                    self._emit("state", phase="verifying")
+                    auto_vs = self._verify_downloaded_files(store, settings, root_ids=scope_ids)
+                    self._emit_snapshot(store)
+                    auto_broken = auto_vs["corrupt"] + auto_vs["missing"]
+                    if auto_broken > 0:
+                        self._log(
+                            "WARN",
+                            f"Auto-check found {auto_broken} damaged/missing file(s) — repairing automatically.",
+                        )
 
             # Download loop: strictly sequential, careful, one by one.
             self._emit("state", phase="downloading")
@@ -861,12 +897,17 @@ class DownloadEngine:
             raise last_err
         raise TransientNetworkError(f"Failed to list folder {folder_id}")
 
-    def _verify_downloaded_files(self, store: StateStore, settings: AppSettings) -> dict[str, int]:
+    def _verify_downloaded_files(
+        self,
+        store: StateStore,
+        settings: AppSettings,
+        root_ids: Optional[list[str]] = None,
+    ) -> dict[str, int]:
         """Verify all completed files in parallel (native OpenSSL C releases the GIL) and flag damage."""
         hw = detect_hardware_profile()
         workers = settings.verify_parallel_workers or hw.verify_workers
         done_items = [
-            it for it in store.get_items(statuses=[ItemStatus.DONE])
+            it for it in store.get_items(statuses=[ItemStatus.DONE], root_ids=root_ids)
             if it.kind != ItemKind.UNSUPPORTED and it.local_rel_path
         ]
         summary = {"checked": 0, "healthy": 0, "corrupt": 0, "missing": 0, "baselined": 0}
