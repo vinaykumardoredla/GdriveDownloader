@@ -1,6 +1,6 @@
 # Google Drive Bulk Downloader
 
-A clean, open-source Python desktop app for **Windows, macOS, and Linux** that downloads **publicly shared Google Drive folders and files** one by one — no bulk zip splitting, smart crash-safe pause/resume, SHA-256 verification, monochrome Black & White dynamic UI (`Auto` / `Light` / `Dark`), portable same-folder config, and built-in GitHub repo-sync updates.
+A clean, open-source Python desktop app for **Windows, macOS, and Linux** that downloads **publicly shared Google Drive folders and files** one by one — no bulk zip splitting, smart crash-safe pause/resume, SHA-256 verification, monochrome Black & White dynamic UI (`Auto` / `Light` / `Dark`), portable-ready config, and built-in GitHub repo-sync updates.
 
 ## Screenshots
 
@@ -30,13 +30,13 @@ Requires **Python 3.10+** (with `tkinter`).
 
 ## How to Use
 
-1. **Paste your Google Drive link(s)** — one per line for multiple folders/files, or click **Import .txt**. Links must be shared as **"Anyone with the link"**.
+1. **Paste your Google Drive link(s)** — one per line for multiple folders/files (use **Paste**, `Ctrl+V`, or **Import .txt**). Links must be shared as **"Anyone with the link"**.
 2. **Choose where to save** your files. If the folder (or a remembered folder) has saved or interrupted progress, the app detects it automatically and offers **Resume Now** / **Switch & Resume**.
 3. Click **Download Files**:
    - While running, the button turns into **Pause** (saves exact byte progress and `.gdrive_part` temp file so **Resume** continues right where it stopped).
    - **Cancel** stops, clears the queue, and removes unfinished `.gdrive_part` temp files — **already saved files are never deleted**.
    - Toggle **◑ Auto / ○ Light / ● Dark** in the header for the monochrome Black & White theme, or **Hide Files** for a compact view.
-   - Use **More ▾** to preview a folder first, **Verify & Repair Downloaded Files**, retry failed/daily-limited files, clear the queue, open a previous folder, export a CSV/JSON report, check for updates, or create shortcuts.
+   - Click **Preview First** to scan a folder before downloading, or use **More ▾** to **Verify & Repair Downloaded Files**, retry failed/daily-limited files, clear the queue, open a previous folder, export a CSV/JSON report, check for updates, or create shortcuts.
    - Open **Settings → Updates** to review live repo changes (`+` added / `~` changed / `-` removed) and confirm before syncing.
 
 ## Key Capabilities
@@ -63,7 +63,7 @@ python -m unittest discover -s tests -v
 - `gdrive_dl/` — Core engine (`app_info.py`, `models.py`, `url_parser.py`, `path_utils.py`, `state_store.py`, `integrity.py`, `drive_client.py`, `downloader.py`, `engine.py`, `shortcuts.py`, `updater.py`)
 - `gui/` — Dynamic monochrome Black & White Tkinter/ttk UI (`app.py`, `theme.py`, `widgets.py`)
 - `assets/` — App icons (`.ico`, `.png`, `.icns`) and UI screenshots (`screenshots/`)
-- `tools/` — Icon generator (`generate_icon.py`) and optional portable archive script (`build_release.py`)
+- `tools/` — Icon generator (`generate_icon.py`) and build script (`build_release.py`)
 - `tests/` — Unit and end-to-end integration tests (local mock HTTP & GitHub repo/Releases servers)
 
 ## Support
