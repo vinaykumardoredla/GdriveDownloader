@@ -25,7 +25,6 @@ from gdrive_dl.drive_client import DriveClient
 from gdrive_dl.engine import DownloadEngine, export_report
 from gdrive_dl.models import (
     AppSettings,
-    ConflictPolicy,
     DownloadItem,
     EngineEvent,
     ItemKind,
@@ -76,14 +75,6 @@ from gui.theme import (
 from gui.widgets import FilterPill, ToastBanner
 
 URL_PLACEHOLDER = "Paste a Google Drive folder or file link here (one per line for multiple links)..."
-
-POLICY_CHOICES: list[tuple[str, str]] = [
-    ("Keep finished files & resume partial downloads (Recommended)", ConflictPolicy.SMART_RESUME.value),
-    ("Skip any file that already exists", ConflictPolicy.SKIP_EXISTING.value),
-    ("Download everything again (replace existing)", ConflictPolicy.OVERWRITE.value),
-]
-POLICY_LABEL_TO_VAL = {lbl: val for lbl, val in POLICY_CHOICES}
-POLICY_VAL_TO_LABEL = {val: lbl for lbl, val in POLICY_CHOICES}
 
 STATUS_LABELS: dict[str, str] = {
     "pending": "◷ Waiting",
@@ -635,9 +626,6 @@ class SettingsDialog(tk.Toplevel):
         self.result: Optional[AppSettings] = None
 
         self._vars: dict[str, tk.Variable] = {
-            "policy_label": tk.StringVar(
-                value=POLICY_VAL_TO_LABEL.get(settings.conflict_policy, POLICY_CHOICES[0][0])
-            ),
             "theme_mode": tk.StringVar(value=settings.theme_mode),
             "preserve_modified_time": tk.BooleanVar(value=settings.preserve_modified_time),
             "save_url_shortcuts_for_unsupported": tk.BooleanVar(
@@ -712,14 +700,6 @@ class SettingsDialog(tk.Toplevel):
 
         dl_box = ttk.LabelFrame(gen, text="Files & Folders", padding=10)
         dl_box.pack(fill="x", pady=(0, 12))
-        ttk.Label(dl_box, text="If a file already exists in your folder:", style="CardTitle.TLabel").pack(anchor="w")
-        ttk.Combobox(
-            dl_box,
-            textvariable=self._vars["policy_label"],
-            values=[lbl for lbl, _ in POLICY_CHOICES],
-            state="readonly",
-            width=54,
-        ).pack(fill="x", pady=(4, 10))
         ttk.Checkbutton(
             dl_box,
             text="Put each shared Google Drive folder inside its own folder",
@@ -1117,12 +1097,8 @@ class SettingsDialog(tk.Toplevel):
 
     def _on_save(self) -> None:
         try:
-            policy_val = POLICY_LABEL_TO_VAL.get(
-                str(self._vars["policy_label"].get()), ConflictPolicy.SMART_RESUME.value
-            )
             base = self._base_settings
             updated = AppSettings(
-                conflict_policy=policy_val,
                 theme_mode=str(self._vars["theme_mode"].get()),
                 delay_between_files=base.delay_between_files,
                 max_retries=base.max_retries,

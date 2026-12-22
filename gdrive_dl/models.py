@@ -294,9 +294,10 @@ class AppSettings:
         self.stop_on_consecutive_network_errors = max(
             1, min(50, int(self.stop_on_consecutive_network_errors))
         )
-        valid_policies = {p.value for p in ConflictPolicy}
-        if self.conflict_policy not in valid_policies:
-            self.conflict_policy = ConflictPolicy.SMART_RESUME.value
+        # Keep the public app on its safe default: validate existing files, resume
+        # partials, and repair damaged downloads. Ignore obsolete skip/overwrite
+        # values from older settings files instead of silently preserving them.
+        self.conflict_policy = ConflictPolicy.SMART_RESUME.value
         for attr, kind in (
             ("doc_export_format", ItemKind.GOOGLE_DOC),
             ("sheet_export_format", ItemKind.GOOGLE_SHEET),

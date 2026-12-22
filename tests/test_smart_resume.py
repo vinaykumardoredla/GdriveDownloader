@@ -8,6 +8,7 @@ import unittest
 
 from gdrive_dl.models import (
     AppSettings,
+    ConflictPolicy,
     DownloadItem,
     ItemKind,
     ItemStatus,
@@ -149,6 +150,12 @@ class TestSmartTaskInspection(unittest.TestCase):
         self.assertEqual(len(s.recent_tasks), 40)
         self.assertTrue(s.auto_resume_on_reconnect)
         self.assertFalse(s.auto_resume_on_launch)
+
+    def test_legacy_conflict_preferences_normalize_to_smart_resume(self):
+        for policy in (ConflictPolicy.SKIP_EXISTING, ConflictPolicy.OVERWRITE):
+            with self.subTest(policy=policy.value):
+                settings = AppSettings(conflict_policy=policy.value).normalized()
+                self.assertEqual(settings.conflict_policy, ConflictPolicy.SMART_RESUME.value)
 
 
 if __name__ == "__main__":
