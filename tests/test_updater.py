@@ -275,6 +275,8 @@ class TestUpdater(unittest.TestCase):
         remote_files = {
             "main.py": b"print('v2')\nline2\n",
             "README.md": b"# Updated README\n",
+            ".gitignore": b"__pycache__/\n",
+            ".github/workflows/release.yml": b"name: release\n",
             "gdrive_dl/new_feature.py": b"def hello():\n    return 1\n",
             "data/should_be_ignored.json": b'{"bad": true}',
         }
@@ -287,12 +289,18 @@ class TestUpdater(unittest.TestCase):
             # Local main.py has CRLF matching remote LF -> must NOT flag as changed!
             (app_dir / "main.py").write_bytes(b"print('v2')\r\nline2\r\n")
             (app_dir / "README.md").write_bytes(b"# Old README\n")
+            (app_dir / ".gitignore").write_bytes(b"__pycache__/\n")
+            (app_dir / ".github" / "workflows").mkdir(parents=True)
+            (app_dir / ".github" / "workflows" / "release.yml").write_bytes(b"name: release\n")
             (app_dir / "obsolete").mkdir()
             (app_dir / "obsolete" / "old.py").write_bytes(b"# remove me\n")
             (app_dir / "data").mkdir()
             (app_dir / "data" / "settings.json").write_bytes(b'{"keep": true}')
             (app_dir / "App.lnk").write_bytes(b"shortcut")
             write_folder_manifest(app_dir, "1.0.0")
+            # Simulate a BOM-prefixed manifest written by PowerShell 5.1 (must still parse!).
+            mp = app_dir / ".app_manifest.json"
+            mp.write_bytes(b"\xef\xbb\xbf" + mp.read_bytes())
             # User adds a personal file after install -> must NOT be tracked or removed!
             (app_dir / "my_notes.txt").write_bytes(b"personal")
 

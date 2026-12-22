@@ -106,6 +106,14 @@ def local_file_matches_git_blob(path: Path, expected_sha1: str) -> bool:
     return False
 
 
+def _strip_leading_rel(path: str) -> str:
+    """Normalize slashes and strip leading './' or '/' WITHOUT eating dotfiles like '.gitignore'."""
+    norm = (path or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _format_repo_diff_notes(
     commit_msg: str,
     commit_date: str,
@@ -227,7 +235,7 @@ def check_for_repo_updates(
         for entry in raw_tree:
             if not isinstance(entry, dict) or entry.get("type") != "blob":
                 continue
-            rel = str(entry.get("path") or "").replace("\\", "/").lstrip("./")
+            rel = _strip_leading_rel(str(entry.get("path") or ""))
             sha = str(entry.get("sha") or "").strip().lower()
             if not rel or not sha or rel == MANIFEST_FILENAME or is_protected_rel_path(rel):
                 continue
@@ -238,10 +246,10 @@ def check_for_repo_updates(
         manifest_path = app_root / MANIFEST_FILENAME
         if manifest_path.exists():
             try:
-                m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                m_data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
                 if isinstance(m_data, dict) and isinstance(m_data.get("files"), list):
                     old_files = {
-                        str(f).replace("\\", "/").lstrip("./")
+                        _strip_leading_rel(str(f))
                         for f in m_data["files"]
                         if not is_protected_rel_path(str(f)) and str(f) != MANIFEST_FILENAME
                     }
@@ -687,7 +695,7 @@ def unwrap_single_root_dir(extracted_dir: Path) -> Path:
 
 def is_protected_rel_path(rel_path: str) -> bool:
     """Return True if a relative path holds user data and must NEVER be modified/deleted."""
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _strip_leading_rel(rel_path)
     if not norm:
         return True
     first = norm.split("/", 1)[0].lower()
@@ -766,10 +774,10 @@ def sync_folder_update(
     old_files: set[str] = set()
     if old_manifest_path.exists():
         try:
-            data = json.loads(old_manifest_path.read_text(encoding="utf-8"))
+            data = json.loads(old_manifest_path.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict) and isinstance(data.get("files"), list):
                 old_files = {
-                    str(f).replace("\\", "/").lstrip("./")
+                    _strip_leading_rel(str(f))
                     for f in data["files"]
                     if not is_protected_rel_path(str(f))
                 }
@@ -913,14 +921,19 @@ $protectedDirs = @('data', 'downloads', '.git', '.venv', 'venv', '__pycache__', 
 $protectedFiles = @('{PORTABLE_FLAG_NAME}', 'user_config.json')
 $protectedSuffixes = @('.sqlite', '.sqlite-wal', '.sqlite-shm', '.gdrive_part', '.lnk', '.desktop', '.pyc', '.pyo')
 
+function Normalize-RelPath([string]$rel) {{
+    $n = ($rel.Replace('\\', '/') -replace '^(\\./)+', '').TrimStart('/')
+    return $n
+}}
+
 function Test-Protected([string]$rel) {{
-    $n = $rel.Replace('\\', '/').TrimStart('./')
+    $n = Normalize-RelPath $rel
     if ([string]::IsNullOrWhiteSpace($n)) {{ return $true }}
     $segs = $n -split '/'
     $first = $segs[0].ToLower()
     if ($protectedDirs -contains $first) {{ return $true }}
     foreach ($s in $segs) {{
-        if ($s.ToLower().EndsWith('.app')) {{ return $true }}
+        if ($s.ToLower() -eq '__pycache__' -or $s.ToLower().EndsWith('.app')) {{ return $true }}
     }}
     $base = [System.IO.Path]::GetFileName($n).ToLower()
     if ($protectedFiles -contains $base) {{ return $true }}
@@ -945,7 +958,7 @@ if (Test-Path $manifestPath) {{
 }}
 
 $stagedFiles = @{{}}
-Get-ChildItem -Path $staged -Recurse -File | ForEach-Object {{
+Get-ChildItem -Path $staged -Recurse -File -Force | ForEach-Object {{
     $rel = $_.FullName.Substring($staged.Length).TrimStart('\\', '/').Replace('\\', '/')
     if ($rel -ne '{MANIFEST_FILENAME}' -and -not (Test-Protected $rel)) {{
         $stagedFiles[$rel] = $_.FullName
@@ -954,7 +967,7 @@ Get-ChildItem -Path $staged -Recurse -File | ForEach-Object {{
 
 $toRemove = @()
 foreach ($old in $oldFiles) {{
-    $rel = $old.Replace('\\', '/').TrimStart('./')
+    $rel = Normalize-RelPath $old
     if (-not $stagedFiles.ContainsKey($rel) -and -not (Test-Protected $rel)) {{
         $toRemove += $rel
     }}
@@ -999,7 +1012,8 @@ try {{
     }}
 
     $manifestObj = @{{ version = $newVersion; commit_sha = $commitSha; files = @($stagedFiles.Keys | Sort-Object) }}
-    $manifestObj | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
+    $manifestJson = $manifestObj | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
 }} catch {{
     foreach ($rel in $createdNew) {{
         $p = Join-Path $target ($rel.Replace('/', '\\'))
@@ -1062,9 +1076,9 @@ Remove-Item -Path {_ps_quote(str(tmp_dir.resolve()))} -Recurse -Force -ErrorActi
     old_manifest = app_root / MANIFEST_FILENAME
     if old_manifest.exists():
         try:
-            old_data = json.loads(old_manifest.read_text(encoding="utf-8"))
+            old_data = json.loads(old_manifest.read_text(encoding="utf-8-sig"))
             old_files = {
-                str(f).replace("\\", "/").lstrip("./")
+                _strip_leading_rel(str(f))
                 for f in old_data.get("files", [])
                 if not is_protected_rel_path(str(f))
             }
