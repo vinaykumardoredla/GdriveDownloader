@@ -29,7 +29,6 @@ from gdrive_dl.models import (
     EngineEvent,
     ItemKind,
     ItemStatus,
-    WORKSPACE_EXPORT_OPTIONS,
     load_settings,
     save_settings,
 )
@@ -424,7 +423,7 @@ class UpdateDialog(tk.Toplevel):
             if info.removed_files:
                 self._lbl_rem.configure(text=f"- {len(info.removed_files)} removed")
                 self._lbl_rem.pack(side="left", padx=(0, 6))
-            self._btn_view.configure(text="View Commit")
+            self._btn_view.configure(text="View Commit" if info.commit_sha else "View Repository")
             self.status_var.set(
                 "Verifies GitHub blob SHA-1 for every file. "
                 "data/, downloads/, .venv/, and shortcuts stay untouched."
@@ -642,10 +641,6 @@ class SettingsDialog(tk.Toplevel):
                 value=settings.save_url_shortcuts_for_unsupported
             ),
             "create_root_subfolder": tk.BooleanVar(value=settings.create_root_subfolder),
-            "doc_export_format": tk.StringVar(value=settings.doc_export_format),
-            "sheet_export_format": tk.StringVar(value=settings.sheet_export_format),
-            "slide_export_format": tk.StringVar(value=settings.slide_export_format),
-            "drawing_export_format": tk.StringVar(value=settings.drawing_export_format),
             "auto_check_updates": tk.BooleanVar(value=settings.auto_check_updates),
             "update_check_interval_min": tk.StringVar(value=str(settings.update_check_interval_min)),
             "auto_update_shortcuts": tk.BooleanVar(value=settings.auto_update_shortcuts),
@@ -748,25 +743,6 @@ class SettingsDialog(tk.Toplevel):
             text="Auto-resume interrupted downloads when the app opens",
             variable=self._vars["auto_resume_on_launch"],
         ).pack(anchor="w", pady=2)
-
-        exp_box = ttk.LabelFrame(gen, text="Google Docs Export Formats", padding=10)
-        exp_box.pack(fill="x")
-        for idx, (label, key, kind) in enumerate(
-            [
-                ("Docs:", "doc_export_format", ItemKind.GOOGLE_DOC),
-                ("Sheets:", "sheet_export_format", ItemKind.GOOGLE_SHEET),
-                ("Slides:", "slide_export_format", ItemKind.GOOGLE_SLIDE),
-                ("Drawings:", "drawing_export_format", ItemKind.GOOGLE_DRAWING),
-            ]
-        ):
-            ttk.Label(exp_box, text=label).grid(row=0, column=idx * 2, sticky="w", padx=(0 if idx == 0 else 12, 4))
-            ttk.Combobox(
-                exp_box,
-                textvariable=self._vars[key],
-                values=WORKSPACE_EXPORT_OPTIONS[kind],
-                state="readonly",
-                width=7,
-            ).grid(row=0, column=idx * 2 + 1, sticky="w")
 
         # --- Tab 2: Shortcuts (dedicated!) ---
         sc_tab = ttk.Frame(tabs, style="Card.TFrame", padding=16)
@@ -1173,10 +1149,11 @@ class SettingsDialog(tk.Toplevel):
                     self._vars["save_url_shortcuts_for_unsupported"].get()
                 ),
                 create_root_subfolder=bool(self._vars["create_root_subfolder"].get()),
-                doc_export_format=str(self._vars["doc_export_format"].get()),
-                sheet_export_format=str(self._vars["sheet_export_format"].get()),
-                slide_export_format=str(self._vars["slide_export_format"].get()),
-                drawing_export_format=str(self._vars["drawing_export_format"].get()),
+                # Workspace documents keep their automatic export formats; the UI does not expose them.
+                doc_export_format=base.doc_export_format,
+                sheet_export_format=base.sheet_export_format,
+                slide_export_format=base.slide_export_format,
+                drawing_export_format=base.drawing_export_format,
                 auto_check_updates=bool(self._vars["auto_check_updates"].get()),
                 update_check_interval_min=int(self._vars["update_check_interval_min"].get()),
                 auto_update_shortcuts=bool(self._vars["auto_update_shortcuts"].get()),

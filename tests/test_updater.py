@@ -349,7 +349,7 @@ class TestUpdater(unittest.TestCase):
                     if self.path == f"/repos/vinaykumardoredla/GdriveDownloader/git/trees/{tree_sha}?recursive=1":
                         self._json({"tree": tree_entries})
                         return
-                    if self.path == f"/repos/vinaykumardoredla/GdriveDownloader/zipball/{commit_sha}":
+                    if self.path == f"/vinaykumardoredla/GdriveDownloader/archive/{commit_sha}.zip":
                         self.send_response(200)
                         self.send_header("Content-Type", "application/zip")
                         self.send_header("Content-Length", str(len(zip_bytes)))
@@ -369,6 +369,7 @@ class TestUpdater(unittest.TestCase):
                     "https://github.com/vinaykumardoredla/GdriveDownloader",
                     target_dir=app_dir,
                     api_base_url=base,
+                    archive_base_url=base,
                 )
                 self.assertTrue(info.has_update)
                 self.assertEqual(info.update_mode, "repo_sync")
@@ -402,12 +403,85 @@ class TestUpdater(unittest.TestCase):
                     "vinaykumardoredla/GdriveDownloader",
                     target_dir=app_dir,
                     api_base_url=base,
+                    archive_base_url=base,
                     use_cache=False,
                 )
                 self.assertFalse(info2.has_update)
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_repo_check_falls_back_to_public_archive_when_api_rate_limited(self):
+        from gdrive_dl.updater import check_for_repo_updates, clear_update_cache
+
+        remote_files = {
+            "README.md": b"# New readme\n",
+            "new.py": b"print('new')\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "app"
+            app_dir.mkdir()
+            (app_dir / "README.md").write_bytes(b"# Old readme\n")
+            (app_dir / "obsolete.py").write_bytes(b"print('obsolete')\n")
+            write_folder_manifest(app_dir, "old", tracked_files=["README.md", "obsolete.py"])
+
+            archive_path = Path(tmp) / "repo.zip"
+            with zipfile.ZipFile(archive_path, "w") as zf:
+                for rel, data in remote_files.items():
+                    zf.writestr(f"vinaykumardoredla-GdriveDownloader-main/{rel}", data)
+            zip_bytes = archive_path.read_bytes()
+
+            class RateLimitHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_GET(self):
+                    if self.path == "/api/repos/vinaykumardoredla/GdriveDownloader/branches/main":
+                        body = json.dumps({"message": "API rate limit exceeded"}).encode("utf-8")
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("X-RateLimit-Remaining", "0")
+                        self.send_header("X-RateLimit-Reset", "9999999999")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if self.path == "/vinaykumardoredla/GdriveDownloader/archive/refs/heads/main.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Length", str(len(zip_bytes)))
+                        self.end_headers()
+                        self.wfile.write(zip_bytes)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), RateLimitHandler)
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            clear_update_cache()
+            try:
+                info = check_for_repo_updates(
+                    "vinaykumardoredla/GdriveDownloader",
+                    target_dir=app_dir,
+                    api_base_url=f"{base}/api",
+                    archive_base_url=base,
+                    use_cache=False,
+                )
+                self.assertTrue(info.has_update)
+                self.assertEqual(info.added_files, ("new.py",))
+                self.assertEqual(info.changed_files, ("README.md",))
+                self.assertEqual(info.removed_files, ("obsolete.py",))
+                self.assertEqual(info.commit_sha, "")
+                self.assertIn("archive/refs/heads/main.zip", info.asset_url)
+
+                staged = download_and_verify_update(info, staging_root=Path(tmp) / "stage")
+                self.assertEqual((staged / "README.md").read_bytes(), remote_files["README.md"])
+                self.assertEqual((staged / "new.py").read_bytes(), remote_files["new.py"])
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

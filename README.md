@@ -10,9 +10,8 @@ A clean, open-source Python desktop app for **Windows, macOS, and Linux** that d
 ### Smart Resume & Interruption Detection (Dark Theme)
 ![Google Drive Bulk Downloader — Dark theme smart resume banner](assets/screenshots/main_dark.png)
 
-| Private & Missing Link Reminder | Integrity, Auto-Repair & Hardware Settings |
-| :---: | :---: |
-| ![Private and missing link reminder banner](assets/screenshots/link_warning.png) | ![Settings Advanced tab with integrity and hardware engine](assets/screenshots/settings_advanced.png) |
+### Private & Missing Link Reminder
+![Private and missing link reminder banner](assets/screenshots/link_warning.png)
 
 ## Run From Source (Windows, Linux, macOS)
 
@@ -46,7 +45,7 @@ Requires **Python 3.10+** (with `tkinter`).
 - **Smart Resume & interruption recovery**: Automatically detects power-cut/crash interruptions, saved progress per URL, remembered progress in other folders (`Switch & Resume`), and orphan `.gdrive_part` files — and auto-resumes when internet reconnects after a drop.
 - **Live GitHub repo-sync updater**: Checks [`vinaykumardoredla/GdriveDownloader`](https://github.com/vinaykumardoredla/GdriveDownloader) on launch and periodically (configurable interval in **Settings → Updates**), shows IDE-style green/amber/red `+ / ~ / -` diffs on rescan, verifies Git blob SHA-1 checksums, preserves dotfiles accurately (`.gitignore`, `.gitattributes`, `.github/`), and asks for confirmation before syncing added, overwritten, and removed files (keeping `data/`, `downloads/`, `.venv/`, `.git/`, shortcuts, and personal files safe).
 - **No API key & no app file-count cap**: Uses public `embeddedfolderview` with `_DRIVE_ivd` metadata enrichment/fallback — zero setup required and no limit on total files, subfolders, or URLs. *(Google itself caps a single folder's unauthenticated embedded view around ~500 direct items; split huge single folders into subfolders or paste individual file links for any remaining items.)*
-- **Google Drive edge cases**: Virus-scan confirmation bypass (`drive.usercontent.google.com`), 24h download quota detection, private-link/404 detection, HTTP 429 exponential backoff, CAPTCHA pause (never bypassed), Google Docs/Sheets/Slides/Drawings export, shortcut cycle guard, and local duplicate-ID copy.
+- **Google Drive edge cases**: Virus-scan confirmation bypass (`drive.usercontent.google.com`), 24h download quota detection, private-link/404 detection, HTTP 429 exponential backoff, CAPTCHA pause (never bypassed), automatic standard-format export for Google Docs/Sheets/Slides/Drawings (no format controls needed), shortcut cycle guard, and local duplicate-ID copy.
 - **Failsafe integrity & auto-repair**: Verifies storage health (free space, write/read roundtrip probe, FAT32 4 GB limit), computes single-pass MD5 + SHA-256 + 4 MiB block hashes while downloading, repairs corrupted partial blocks in place via HTTP `Range` (or trims and resumes cleanly), and automatically verifies/re-downloads missing or silently corrupted files when resuming after an interruption or detected disk issue.
 - **Crash-safe & cross-platform**: HTTP `Range` byte-level resume, atomic `.gdrive_part` → final rename, SQLite WAL manifest (v2 with automatic v1 migration) + disk reconciliation, destination PID lock file, filename sanitization, deterministic collision suffixes, and Windows long-path (`\\?\`) support. Native OpenSSL C hashing uses hardware SHA acceleration automatically on x86_64, ARM64, and Apple Silicon.
 

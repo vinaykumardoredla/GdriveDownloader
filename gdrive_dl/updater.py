@@ -14,9 +14,11 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from typing import Callable, Optional
+from urllib.parse import quote
 import zipfile
 
 import requests
@@ -48,6 +50,42 @@ def clear_update_cache() -> None:
 
 class UpdateError(Exception):
     """Raised when checking, downloading, verifying, or applying an update fails."""
+
+
+class GitHubRateLimitError(UpdateError):
+    """Raised for GitHub API primary or secondary rate-limit responses."""
+
+
+def _github_api_error(resp: requests.Response, context: str) -> UpdateError:
+    """Explain GitHub 403/429 responses without mistaking every 403 for a quota limit."""
+    body = resp.text[:1000].lower()
+    remaining = str(resp.headers.get("X-RateLimit-Remaining") or "").strip()
+    is_rate_limited = (
+        resp.status_code == 429
+        or remaining == "0"
+        or "rate limit" in body
+        or "secondary rate" in body
+    )
+    if not is_rate_limited:
+        return UpdateError(
+            f"GitHub denied the {context} (HTTP {resp.status_code}); this is not identified as a rate limit."
+        )
+
+    reset_at = str(resp.headers.get("X-RateLimit-Reset") or "").strip()
+    retry_after = str(resp.headers.get("Retry-After") or "").strip()
+    wait_text = ""
+    try:
+        if retry_after:
+            wait_s = max(1, int(float(retry_after)))
+        elif reset_at:
+            wait_s = max(1, int(float(reset_at) - time.time()))
+        else:
+            wait_s = 0
+        if wait_s:
+            wait_text = f" GitHub says to retry in about {max(1, wait_s // 60)} minute(s)."
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return GitHubRateLimitError(f"GitHub's {context} API is temporarily rate-limited." + wait_text)
 
 
 @dataclass
@@ -156,6 +194,7 @@ def check_for_repo_updates(
     branch: str = "",
     timeout_s: int = 15,
     api_base_url: str = "https://api.github.com",
+    archive_base_url: str = "https://github.com",
     session: Optional[requests.Session] = None,
     use_cache: bool = False,
 ) -> UpdateInfo:
@@ -193,8 +232,8 @@ def check_for_repo_updates(
             raise UpdateError(f"Could not reach GitHub to check updates: {exc}") from exc
         if resp.status_code == 404:
             raise UpdateError(f"Repository or branch not found on GitHub: '{repo}'.")
-        if resp.status_code == 403:
-            raise UpdateError("GitHub API rate limit reached. Please try again in a few minutes.")
+        if resp.status_code in (403, 429):
+            raise _github_api_error(resp, "update check")
         if resp.status_code != 200:
             raise UpdateError(f"GitHub returned HTTP {resp.status_code} while checking updates.")
         try:
@@ -205,7 +244,7 @@ def check_for_repo_updates(
             raise UpdateError("Unexpected response format from GitHub API.")
         return data
 
-    def _perform(http: requests.Session) -> UpdateInfo:
+    def _perform_api(http: requests.Session) -> UpdateInfo:
         chosen_branch = (branch or "").strip() or "main"
         try:
             branch_data = _get_json(http, f"{api_root}/repos/{repo}/branches/{chosen_branch}")
@@ -283,7 +322,7 @@ def check_for_repo_updates(
             release_url=f"https://github.com/{repo}/commit/{commit_sha}",
             release_notes=notes,
             asset_name=f"{repo.replace('/', '-')}-{short_sha}.zip",
-            asset_url=f"{api_root}/repos/{repo}/zipball/{commit_sha}",
+            asset_url=f"{archive_base_url.rstrip('/')}/{repo}/archive/{commit_sha}.zip",
             asset_size=0,
             expected_sha256="",
             update_mode="repo_sync",
@@ -294,6 +333,108 @@ def check_for_repo_updates(
             removed_files=tuple(removed),
             remote_tree_shas=remote_shas,
         )
+
+    def _perform_archive_fallback(http: requests.Session, rate_error: GitHubRateLimitError) -> UpdateInfo:
+        """Use GitHub's public source archive when the REST API quota is exhausted."""
+        chosen_branch = (branch or "").strip() or "main"
+        archive_url = (
+            f"{archive_base_url.rstrip('/')}/{repo}/archive/refs/heads/"
+            f"{quote(chosen_branch, safe='')}.zip"
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="gdrive-update-check-") as temp_dir:
+                temp_root = Path(temp_dir)
+                archive_path = temp_root / "repo.zip"
+                with http.get(
+                    archive_url,
+                    headers={"User-Agent": headers["User-Agent"]},
+                    timeout=timeout_s,
+                    stream=True,
+                ) as resp:
+                    if resp.status_code != 200:
+                        raise UpdateError(
+                            f"GitHub's source-archive fallback returned HTTP {resp.status_code}."
+                        )
+                    with archive_path.open("wb") as out:
+                        for chunk in resp.iter_content(chunk_size=128 * 1024):
+                            if chunk:
+                                out.write(chunk)
+
+                extracted = temp_root / "extracted"
+                safe_extract_archive(archive_path, extracted)
+                source_root = unwrap_single_root_dir(extracted)
+                remote_shas: dict[str, str] = {}
+                for path in sorted(source_root.rglob("*")):
+                    if not path.is_file():
+                        continue
+                    rel = path.relative_to(source_root).as_posix()
+                    if rel == MANIFEST_FILENAME or is_protected_rel_path(rel):
+                        continue
+                    remote_shas[rel] = compute_git_blob_sha1_bytes(path.read_bytes())
+
+                old_files: set[str] = set()
+                manifest_path = app_root / MANIFEST_FILENAME
+                if manifest_path.exists():
+                    try:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                        if isinstance(manifest, dict) and isinstance(manifest.get("files"), list):
+                            old_files = {
+                                _strip_leading_rel(str(item))
+                                for item in manifest["files"]
+                                if not is_protected_rel_path(str(item)) and str(item) != MANIFEST_FILENAME
+                            }
+                    except (OSError, json.JSONDecodeError):
+                        old_files = set()
+
+                added = [rel for rel in sorted(remote_shas) if not (app_root / rel).is_file()]
+                changed = [
+                    rel for rel in sorted(remote_shas)
+                    if (app_root / rel).is_file()
+                    and not local_file_matches_git_blob(app_root / rel, remote_shas[rel])
+                ]
+                removed = sorted(
+                    rel for rel in old_files
+                    if rel not in remote_shas
+                    and not is_protected_rel_path(rel)
+                    and (app_root / rel).is_file()
+                )
+        except requests.RequestException as exc:
+            raise UpdateError(f"Could not retrieve GitHub's public source archive: {exc}") from exc
+
+        has_update = bool(added or changed or removed)
+        notes = _format_repo_diff_notes(
+            "Source files compared using GitHub's public archive (API fallback)", "", added, changed, removed
+        )
+        return UpdateInfo(
+            current_version=bundled_ver,
+            latest_version=f"{chosen_branch} (source archive)",
+            has_update=has_update,
+            repo=repo,
+            release_url=f"https://github.com/{repo}/tree/{quote(chosen_branch, safe='/')}",
+            release_notes=notes,
+            asset_name=f"{repo.replace('/', '-')}-{chosen_branch.replace('/', '-')}.zip",
+            asset_url=archive_url,
+            asset_size=0,
+            expected_sha256="",
+            update_mode="repo_sync",
+            branch=chosen_branch,
+            commit_sha="",
+            added_files=tuple(added),
+            changed_files=tuple(changed),
+            removed_files=tuple(removed),
+            remote_tree_shas=remote_shas,
+        )
+
+    def _perform(http: requests.Session) -> UpdateInfo:
+        try:
+            return _perform_api(http)
+        except GitHubRateLimitError as rate_error:
+            try:
+                return _perform_archive_fallback(http, rate_error)
+            except (UpdateError, OSError, zipfile.BadZipFile) as fallback_error:
+                raise UpdateError(
+                    f"{rate_error} The GitHub source-archive fallback could not complete: {fallback_error}"
+                ) from fallback_error
 
     if session is not None:
         info = _perform(session)
@@ -443,8 +584,8 @@ def check_for_updates(
 
         if resp.status_code == 404:
             raise UpdateError(f"No published releases were found for '{repo}' yet.")
-        if resp.status_code == 403:
-            raise UpdateError("GitHub API rate limit reached. Please try again in a few minutes.")
+        if resp.status_code in (403, 429):
+            raise _github_api_error(resp, "release check")
         if resp.status_code != 200:
             raise UpdateError(f"GitHub returned HTTP {resp.status_code} while checking updates.")
 
