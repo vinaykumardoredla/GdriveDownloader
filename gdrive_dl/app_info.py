@@ -83,7 +83,7 @@ def get_resource_path(relative_path: str) -> Path:
 
 
 def get_release_info() -> tuple[str, str]:
-    """Return (version, github_repo_slug) reading bundled assets/release_info.json if present."""
+    """Return (version, fixed github_repo_slug); repo URL is locked to DEFAULT_GITHUB_REPO."""
     version = APP_VERSION
     repo = normalize_repo_slug(DEFAULT_GITHUB_REPO)
     info_file = get_resource_path(RELEASE_INFO_REL)
@@ -94,9 +94,6 @@ def get_release_info() -> tuple[str, str]:
                 v = str(data.get("version") or "").strip().lstrip("vV")
                 if v:
                     version = v
-                r = normalize_repo_slug(str(data.get("github_repo") or ""))
-                if r:
-                    repo = r
         except (OSError, json.JSONDecodeError):
             pass
     return version, repo

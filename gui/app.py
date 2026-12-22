@@ -19,11 +19,9 @@ from gdrive_dl.app_info import (
     get_data_dir,
     get_release_info,
     is_portable_mode,
-    normalize_repo_slug,
 )
 from gdrive_dl.drive_client import DriveClient
 from gdrive_dl.engine import DownloadEngine, export_report
-from gdrive_dl.integrity import detect_hardware_profile
 from gdrive_dl.models import (
     AppSettings,
     ConflictPolicy,
@@ -607,7 +605,7 @@ class UpdateDialog(tk.Toplevel):
 
 
 class SettingsDialog(tk.Toplevel):
-    """Focused 4-tab Settings dialog: General | Shortcuts | Updates | Advanced."""
+    """Focused 3-tab Settings dialog: General | Shortcuts | Updates."""
 
     def __init__(
         self,
@@ -623,6 +621,7 @@ class SettingsDialog(tk.Toplevel):
         super().__init__(parent)
         self.title("Settings")
         self.palette = palette
+        self._base_settings = settings
         self._on_theme_preview = on_theme_preview
         self._initial_tab = initial_tab
         self._update_unread = update_unread
@@ -638,19 +637,6 @@ class SettingsDialog(tk.Toplevel):
                 value=POLICY_VAL_TO_LABEL.get(settings.conflict_policy, POLICY_CHOICES[0][0])
             ),
             "theme_mode": tk.StringVar(value=settings.theme_mode),
-            "delay_between_files": tk.StringVar(value=str(settings.delay_between_files)),
-            "max_retries": tk.StringVar(value=str(settings.max_retries)),
-            "chunk_size_kb": tk.StringVar(value=str(settings.chunk_size_kb)),
-            "request_timeout_s": tk.StringVar(value=str(settings.request_timeout_s)),
-            "speed_limit_kbps": tk.StringVar(value=str(settings.speed_limit_kbps)),
-            "min_free_disk_mb": tk.StringVar(value=str(settings.min_free_disk_mb)),
-            "stop_on_consecutive_network_errors": tk.StringVar(
-                value=str(settings.stop_on_consecutive_network_errors)
-            ),
-            "verify_md5": tk.BooleanVar(value=settings.verify_md5),
-            "verify_integrity": tk.BooleanVar(value=settings.verify_integrity),
-            "auto_repair_corrupt": tk.BooleanVar(value=settings.auto_repair_corrupt),
-            "storage_health_check": tk.BooleanVar(value=settings.storage_health_check),
             "preserve_modified_time": tk.BooleanVar(value=settings.preserve_modified_time),
             "save_url_shortcuts_for_unsupported": tk.BooleanVar(
                 value=settings.save_url_shortcuts_for_unsupported
@@ -660,7 +646,6 @@ class SettingsDialog(tk.Toplevel):
             "sheet_export_format": tk.StringVar(value=settings.sheet_export_format),
             "slide_export_format": tk.StringVar(value=settings.slide_export_format),
             "drawing_export_format": tk.StringVar(value=settings.drawing_export_format),
-            "github_repo": tk.StringVar(value=settings.github_repo or get_release_info()[1]),
             "auto_check_updates": tk.BooleanVar(value=settings.auto_check_updates),
             "update_check_interval_min": tk.StringVar(value=str(settings.update_check_interval_min)),
             "auto_update_shortcuts": tk.BooleanVar(value=settings.auto_update_shortcuts),
@@ -680,7 +665,6 @@ class SettingsDialog(tk.Toplevel):
         self._desktop_status = tk.StringVar(value="Desktop: Checking…")
         self._start_status = tk.StringVar(value=f"{'Start Menu' if sys.platform == 'win32' else 'App List'}: Checking…")
         self._local_status = tk.StringVar(value="Project Folder: Checking…")
-        self._repo_hint_var = tk.StringVar(value="")
         if available_update and available_update.has_update:
             if available_update.update_mode == "repo_sync":
                 initial_upd_msg = f"✓ Changes found: {available_update.diff_summary} ({available_update.latest_version})"
@@ -693,7 +677,6 @@ class SettingsDialog(tk.Toplevel):
             initial_upd_msg = "Click Check Now to compare your files against the live GitHub repo."
         self._upd_status_var = tk.StringVar(value=initial_upd_msg)
         self._build_ui()
-        self._validate_repo_hint()
         self._poll_ui_queue()
         self._refresh_shortcut_status_async()
 
@@ -893,16 +876,21 @@ class SettingsDialog(tk.Toplevel):
         if self._pending_update_info and self._pending_update_info.has_update:
             self._btn_install_upd.pack(side="left", padx=(8, 0))
 
-        repo_box = ttk.LabelFrame(upd_tab, text="Update Source (GitHub)", padding=12)
+        repo_box = ttk.LabelFrame(upd_tab, text="Update Source (GitHub — Fixed)", padding=12)
         repo_box.pack(fill="x")
         repo_box.columnconfigure(1, weight=1)
+        _, fixed_repo = get_release_info()
         ttk.Label(repo_box, text="GitHub Repo:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-        repo_entry = ttk.Entry(repo_box, textvariable=self._vars["github_repo"], width=36)
-        repo_entry.grid(row=0, column=1, sticky="ew", pady=3)
-        self._vars["github_repo"].trace_add("write", lambda *_: self._validate_repo_hint())
-        ttk.Label(repo_box, textvariable=self._repo_hint_var, style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(2, 6)
-        )
+        ttk.Label(
+            repo_box,
+            text=f"https://github.com/{fixed_repo}",
+            style="CardTitle.TLabel",
+        ).grid(row=0, column=1, sticky="w", pady=3)
+        ttk.Label(
+            repo_box,
+            text="Locked to the official repository so updates cannot be changed or redirected.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 6))
         ttk.Checkbutton(
             repo_box,
             text="Auto-check repo for changes on launch and periodically",
@@ -925,76 +913,13 @@ class SettingsDialog(tk.Toplevel):
             style="Muted.TLabel",
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        # --- Tab 4: Advanced ---
-        adv = ttk.Frame(tabs, style="Card.TFrame", padding=16)
-        tabs.add(adv, text="  Advanced  ")
-        adv.columnconfigure(1, weight=1)
-        adv.columnconfigure(3, weight=1)
-
-        fields = [
-            ("Wait between files (sec):", "delay_between_files", 0, 0),
-            ("Retries per file:", "max_retries", 0, 2),
-            ("Speed limit (KB/s, 0=max):", "speed_limit_kbps", 1, 0),
-            ("Min free disk space (MB):", "min_free_disk_mb", 1, 2),
-            ("Timeout (sec):", "request_timeout_s", 2, 0),
-            ("Chunk size (KB):", "chunk_size_kb", 2, 2),
-            ("Pause after N failed files:", "stop_on_consecutive_network_errors", 3, 0),
-        ]
-        for label, key, row, col in fields:
-            ttk.Label(adv, text=label).grid(
-                row=row, column=col, sticky="w", padx=(0 if col == 0 else 16, 8), pady=5
-            )
-            ttk.Entry(adv, textvariable=self._vars[key], width=10).grid(
-                row=row, column=col + 1, sticky="w", pady=5
-            )
-
-        ttk.Checkbutton(
-            adv,
-            text="Verify MD5 checksum when provided by Google Drive",
-            variable=self._vars["verify_md5"],
-        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(8, 2))
-        ttk.Checkbutton(
-            adv,
-            text="Compute & verify byte-for-byte SHA-256 integrity on downloads",
-            variable=self._vars["verify_integrity"],
-        ).grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
-        ttk.Checkbutton(
-            adv,
-            text="Auto-repair corrupted partial blocks and damaged files",
-            variable=self._vars["auto_repair_corrupt"],
-        ).grid(row=6, column=0, columnspan=4, sticky="w", pady=2)
-        ttk.Checkbutton(
-            adv,
-            text="Run storage write/read integrity probe before downloading",
-            variable=self._vars["storage_health_check"],
-        ).grid(row=7, column=0, columnspan=4, sticky="w", pady=(2, 8))
-
-        hw = detect_hardware_profile()
-        hw_box = ttk.LabelFrame(adv, text="Hardware & Integrity Engine", padding=8)
-        hw_box.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(0, 8))
-        accel_extra = f"  •  Optional: {', '.join(hw.optional_accelerators)}" if hw.optional_accelerators else ""
-        ttk.Label(
-            hw_box,
-            text=(
-                f"{hw.platform_label}  •  {hw.cpu_cores} core(s)  •  "
-                f"{hw.verify_workers} verify worker(s){accel_extra}\n"
-                f"Hashing: {hw.hash_backend}"
-            ),
-        ).pack(anchor="w")
-        ttk.Label(
-            hw_box,
-            text=hw.note,
-            style="Muted.TLabel",
-            wraplength=500,
-        ).pack(anchor="w", pady=(3, 0))
-
         btns = ttk.Frame(outer, style="App.TFrame")
         btns.pack(fill="x")
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=self.destroy).pack(side="right", padx=(8, 0))
         ttk.Button(btns, text="Save", style="Accent.TButton", command=self._on_save).pack(side="right")
 
         tabs.bind("<<NotebookTabChanged>>", self._on_tab_changed)
-        if 0 <= self._initial_tab < 4:
+        if 0 <= self._initial_tab < 3:
             tabs.select(self._initial_tab)
         if self._initial_tab == 2:
             self._mark_update_seen()
@@ -1069,15 +994,6 @@ class SettingsDialog(tk.Toplevel):
             pass
         if not self._closed:
             self._ui_poll_after_id = self.after(60, self._poll_ui_queue)
-
-    def _validate_repo_hint(self) -> None:
-        raw = str(self._vars["github_repo"].get()).strip()
-        if not raw:
-            self._repo_hint_var.set("Format: owner/repo (or full GitHub URL)")
-        elif normalize_repo_slug(raw):
-            self._repo_hint_var.set(f"✓ Will check: {normalize_repo_slug(raw)}")
-        else:
-            self._repo_hint_var.set("⚠ Enter a valid GitHub repo like username/GdriveDownloader")
 
     def _refresh_shortcut_status_async(self) -> None:
         if self._sc_busy:
@@ -1181,10 +1097,7 @@ class SettingsDialog(tk.Toplevel):
         self._apply_shortcut_status(st, None)
 
     def _check_updates_now(self) -> None:
-        repo = normalize_repo_slug(str(self._vars["github_repo"].get()))
-        if not repo:
-            self._upd_status_var.set("Enter a GitHub repository (e.g. username/GdriveDownloader) below first.")
-            return
+        _, repo = get_release_info()
         self._btn_check_upd.configure(state="disabled", text="Checking…")
         self._upd_status_var.set(f"Checking {repo}…")
         self._btn_install_upd.pack_forget()
@@ -1243,22 +1156,22 @@ class SettingsDialog(tk.Toplevel):
             policy_val = POLICY_LABEL_TO_VAL.get(
                 str(self._vars["policy_label"].get()), ConflictPolicy.SMART_RESUME.value
             )
+            base = self._base_settings
             updated = AppSettings(
                 conflict_policy=policy_val,
                 theme_mode=str(self._vars["theme_mode"].get()),
-                delay_between_files=float(self._vars["delay_between_files"].get()),
-                max_retries=int(self._vars["max_retries"].get()),
-                chunk_size_kb=int(self._vars["chunk_size_kb"].get()),
-                request_timeout_s=int(self._vars["request_timeout_s"].get()),
-                speed_limit_kbps=int(self._vars["speed_limit_kbps"].get()),
-                min_free_disk_mb=int(self._vars["min_free_disk_mb"].get()),
-                stop_on_consecutive_network_errors=int(
-                    self._vars["stop_on_consecutive_network_errors"].get()
-                ),
-                verify_md5=bool(self._vars["verify_md5"].get()),
-                verify_integrity=bool(self._vars["verify_integrity"].get()),
-                auto_repair_corrupt=bool(self._vars["auto_repair_corrupt"].get()),
-                storage_health_check=bool(self._vars["storage_health_check"].get()),
+                delay_between_files=base.delay_between_files,
+                max_retries=base.max_retries,
+                chunk_size_kb=base.chunk_size_kb,
+                request_timeout_s=base.request_timeout_s,
+                speed_limit_kbps=base.speed_limit_kbps,
+                min_free_disk_mb=base.min_free_disk_mb,
+                stop_on_consecutive_network_errors=base.stop_on_consecutive_network_errors,
+                verify_md5=base.verify_md5,
+                verify_integrity=base.verify_integrity,
+                auto_repair_corrupt=base.auto_repair_corrupt,
+                storage_health_check=base.storage_health_check,
+                verify_parallel_workers=base.verify_parallel_workers,
                 preserve_modified_time=bool(self._vars["preserve_modified_time"].get()),
                 save_url_shortcuts_for_unsupported=bool(
                     self._vars["save_url_shortcuts_for_unsupported"].get()
@@ -1268,7 +1181,6 @@ class SettingsDialog(tk.Toplevel):
                 sheet_export_format=str(self._vars["sheet_export_format"].get()),
                 slide_export_format=str(self._vars["slide_export_format"].get()),
                 drawing_export_format=str(self._vars["drawing_export_format"].get()),
-                github_repo=normalize_repo_slug(str(self._vars["github_repo"].get())),
                 auto_check_updates=bool(self._vars["auto_check_updates"].get()),
                 update_check_interval_min=int(self._vars["update_check_interval_min"].get()),
                 auto_update_shortcuts=bool(self._vars["auto_update_shortcuts"].get()),
@@ -1281,7 +1193,7 @@ class SettingsDialog(tk.Toplevel):
         except ValueError as exc:
             messagebox.showerror(
                 "Check Values",
-                f"Please enter valid numbers in Advanced settings.\n\n({exc})",
+                f"Please check your settings values.\n\n({exc})",
                 parent=self,
             )
             return
@@ -3167,7 +3079,7 @@ class GdriveDownloaderApp:
     # --- Updates ---
 
     def _effective_repo(self) -> str:
-        return normalize_repo_slug(self.settings.github_repo) or self._bundled_repo
+        return self._bundled_repo
 
     # --- Updates (in-app launch popup + unread dot on Settings -> Updates) ---
 

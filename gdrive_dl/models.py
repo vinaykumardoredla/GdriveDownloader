@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from .app_info import get_data_dir, normalize_repo_slug
+from .app_info import get_data_dir
 
 
 class ItemKind(str, Enum):
@@ -258,7 +258,6 @@ class AppSettings:
     sheet_export_format: str = "xlsx"
     slide_export_format: str = "pptx"
     drawing_export_format: str = "png"
-    github_repo: str = ""
     auto_check_updates: bool = True
     update_check_interval_min: int = 30
     auto_update_shortcuts: bool = True
@@ -307,7 +306,6 @@ class AppSettings:
             opts = WORKSPACE_EXPORT_OPTIONS[kind]
             if getattr(self, attr) not in opts:
                 setattr(self, attr, opts[0])
-        self.github_repo = normalize_repo_slug(self.github_repo)
         self.last_app_dir = (self.last_app_dir or "").strip()
         if not isinstance(self.recent_tasks, dict):
             self.recent_tasks = {}
