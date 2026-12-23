@@ -22,7 +22,7 @@ from gdrive_dl.app_info import (
     is_portable_mode,
 )
 from gdrive_dl.drive_client import DriveClient
-from gdrive_dl.engine import DownloadEngine, export_report
+from gdrive_dl.engine import DownloadEngine, clear_session, export_report
 from gdrive_dl.models import (
     AppSettings,
     DownloadItem,
@@ -2849,8 +2849,19 @@ class GdriveDownloaderApp:
         self._hide_access_warning()
         self._has_placeholder = False
         self.url_text.delete("1.0", "end")
+        # Clear the visible Files tab together with the URL input.
+        self._clear_displayed_files()
         if not self.engine.is_running:
-            self._clear_displayed_files()
+            # Remove the persisted queue manifest too, otherwise the old item list
+            # is loaded again on the next launch. Final downloaded files are kept.
+            dest = self.dest_var.get().strip()
+            if dest:
+                try:
+                    clear_session(dest, remove_part_files=True)
+                    self._last_task_info = {}
+                except Exception as exc:
+                    self._append_log("WARN", f"Could not clear saved file list: {exc}")
+                    self.toast.show("Could not clear the saved file list")
         if self.root.focus_get() != self.url_text:
             self._set_placeholder()
         self._update_url_badge()
