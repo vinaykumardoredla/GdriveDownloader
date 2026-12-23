@@ -1056,6 +1056,8 @@ class SettingsDialog(tk.Toplevel):
         try:
             base = self._base_settings
             updated = AppSettings(
+                last_dest_dir=base.last_dest_dir,
+                last_url_text=base.last_url_text,
                 theme_mode=str(self._vars["theme_mode"].get()),
                 delay_between_files=base.delay_between_files,
                 max_retries=base.max_retries,
@@ -1147,6 +1149,7 @@ class GdriveDownloaderApp:
         self._access_results: dict[str, tuple[str, str, str]] = {}
         self._access_check_after_id: Optional[str] = None
         self._access_check_gen = 0
+        self._access_checking = False
         self._access_warn_var = tk.StringVar(value="")
         self._access_warn_visible = False
         self._access_warn_frame: Optional[tk.Frame] = None
@@ -1182,6 +1185,7 @@ class GdriveDownloaderApp:
             self.dest_var.set(os.path.join(get_default_downloads_dir(), "GoogleDrive"))
 
         self._set_placeholder()
+        self._restore_last_url()
         self._update_url_badge()
         self._check_existing_session(load_items=True)
         self._update_buttons()
@@ -1814,12 +1818,14 @@ class GdriveDownloaderApp:
         self._access_check_gen += 1
         raw = self._get_url_text()
         if not raw:
+            self._access_checking = False
             self._access_results.clear()
             self._hide_access_warning()
             self._update_url_badge()
             return
         parsed, _ = parse_urls_from_text(raw)
         if not parsed:
+            self._access_checking = False
             self._access_results.clear()
             self._hide_access_warning()
             return
@@ -1828,7 +1834,9 @@ class GdriveDownloaderApp:
         for k in list(self._access_results):
             if k not in live:
                 del self._access_results[k]
+        self._access_checking = True
         self._render_access_warning(parsed)
+        self._update_url_badge()
         self._access_check_after_id = self.root.after(delay_ms, self._start_access_check)
 
     def _start_access_check(self, force: bool = False) -> None:
@@ -1837,12 +1845,14 @@ class GdriveDownloaderApp:
             return
         raw = self._get_url_text()
         if not raw:
+            self._access_checking = False
             self._access_results.clear()
             self._hide_access_warning()
             self._update_url_badge()
             return
         parsed, _ = parse_urls_from_text(raw)
         if not parsed:
+            self._access_checking = False
             self._access_results.clear()
             self._hide_access_warning()
             return
@@ -1865,8 +1875,11 @@ class GdriveDownloaderApp:
                 seen_keys.add(ckey)
                 to_check.append(p)
 
+        self._access_checking = True
         self._render_access_warning(parsed)
         if not to_check:
+            self._access_checking = False
+            self._update_url_badge()
             if force:
                 self.toast.show("✓ All links are public")
             return
@@ -1882,25 +1895,30 @@ class GdriveDownloaderApp:
         settings_snap = self.settings
         urls_snap = list(parsed)
 
-        def _worker() -> None:
+        def _check_one(p) -> tuple[str, str, str, str, str]:
+            """Check one link with an isolated session so links can be checked in parallel."""
             client = None
-            results: list[tuple[str, str, str, str, str]] = []
             try:
+                if self._closing or gen != self._access_check_gen:
+                    return p.canonical_url, p.item_id, p.resource_key or "", "stale", ""
                 client = self._client_factory(settings_snap)
-                for p in to_check:
-                    if self._closing or gen != self._access_check_gen:
-                        return
-                    try:
-                        state, detail = client.check_link_access(
-                            p.item_id,
-                            hint_kind=p.kind,
-                            resource_key=p.resource_key,
-                        )
-                    except Exception:
-                        state, detail = "unknown", "Could not verify access right now"
-                    results.append((p.canonical_url, p.item_id, p.resource_key or "", state, detail))
+                try:
+                    state, detail = client.check_link_access(
+                        p.item_id,
+                        hint_kind=p.kind,
+                        resource_key=p.resource_key,
+                    )
+                except Exception:
+                    state, detail = "unknown", "Could not verify access right now"
+                return p.canonical_url, p.item_id, p.resource_key or "", state, detail
             except Exception:
-                return
+                return (
+                    p.canonical_url,
+                    p.item_id,
+                    p.resource_key or "",
+                    "unknown",
+                    "Could not verify access right now",
+                )
             finally:
                 sess = getattr(client, "session", None)
                 if sess is not None:
@@ -1908,15 +1926,50 @@ class GdriveDownloaderApp:
                         sess.close()
                     except Exception:
                         pass
-            if not self._closing and gen == self._access_check_gen:
+
+        def _worker() -> None:
+            # Parallelize independent links with daemon workers so closing the app
+            # never waits for a stale network request. Keep the cap conservative.
+            work_queue: "queue.Queue" = queue.Queue()
+            result_queue: "queue.Queue[tuple[str, str, str, str, str]]" = queue.Queue()
+            for item in to_check:
+                work_queue.put(item)
+
+            def _access_worker() -> None:
+                while True:
+                    try:
+                        item = work_queue.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        result_queue.put(_check_one(item))
+                    finally:
+                        work_queue.task_done()
+
+            workers = [
+                threading.Thread(target=_access_worker, daemon=True, name="LinkAccessOne")
+                for _ in range(min(4, len(to_check)))
+            ]
+            for worker in workers:
+                worker.start()
+
+            results: list[tuple[str, str, str, str, str]] = []
+            for _ in to_check:
+                row = result_queue.get()
+                if row[3] == "stale":
+                    continue
+                results.append(row)
+                if self._closing or gen != self._access_check_gen:
+                    return
                 self.event_queue.put(
                     EngineEvent(
                         type="access_check_done",
                         payload={
                             "gen": gen,
                             "urls_snap": urls_snap,
-                            "results": results,
+                            "results": list(results),
                             "force": force,
+                            "complete": len(results) == len(to_check),
                         },
                     )
                 )
@@ -1930,9 +1983,12 @@ class GdriveDownloaderApp:
         urls_snap: list,
         results: list[tuple[str, str, str, str, str]],
         force: bool,
+        complete: bool = True,
     ) -> None:
         if self._closing or gen != self._access_check_gen:
             return
+        if complete:
+            self._access_checking = False
         now = time.monotonic()
         # Propagate results to any duplicate canonical URLs sharing (item_id, resource_key).
         by_ckey: dict[tuple[str, str], tuple[str, str]] = {}
@@ -1949,7 +2005,7 @@ class GdriveDownloaderApp:
 
         current_parsed, _ = parse_urls_from_text(self._get_url_text())
         self._render_access_warning(current_parsed)
-        if force and current_parsed:
+        if force and complete and current_parsed:
             bad = [
                 p for p in current_parsed
                 if self._access_results.get(p.canonical_url, ("", "", ""))[1] in ("locked", "not_found")
@@ -2066,6 +2122,10 @@ class GdriveDownloaderApp:
             self._url_badge_lbl.configure(style="Muted.TLabel")
             return
         parsed, invalid = parse_urls_from_text(raw)
+        if self._access_checking and parsed and not invalid:
+            self.url_badge_var.set("Checking link access…")
+            self._url_badge_lbl.configure(style="CardTitle.TLabel")
+            return
         if parsed and not invalid:
             states = [self._access_results.get(p.canonical_url, ("", "", ""))[1] for p in parsed]
             bad_n = sum(1 for st in states if st in ("locked", "not_found"))
@@ -2120,6 +2180,19 @@ class GdriveDownloaderApp:
             self.url_text.delete("1.0", "end")
             self.url_text.insert("1.0", URL_PLACEHOLDER)
 
+    def _restore_last_url(self) -> None:
+        """Restore only the explicitly saved URL-box contents, never old state roots."""
+        raw = (self.settings.last_url_text or "").strip()
+        if not raw:
+            return
+        parsed, _ = parse_urls_from_text(raw)
+        if not parsed:
+            self.settings.last_url_text = ""
+            return
+        self._clear_placeholder()
+        self.url_text.insert("1.0", "\n".join(p.canonical_url for p in parsed))
+        self._schedule_access_check(delay_ms=150)
+
     def _clear_placeholder(self) -> None:
         if self._has_placeholder:
             self._has_placeholder = False
@@ -2164,6 +2237,9 @@ class GdriveDownloaderApp:
 
     def _persist_settings(self) -> None:
         self.settings.last_dest_dir = self.dest_var.get().strip()
+        raw_url = self._get_url_text()
+        parsed_urls, _ = parse_urls_from_text(raw_url) if raw_url else ([], [])
+        self.settings.last_url_text = "\n".join(p.canonical_url for p in parsed_urls)
         try:
             self.settings.window_geometry = self.root.geometry()
         except tk.TclError:
@@ -2555,11 +2631,6 @@ class GdriveDownloaderApp:
                     self._record_recent_tasks(dest, [r.root_id for r in roots])
                 if load_items and items is not None:
                     self._apply_snapshot(items, summary)
-                    if not self._get_url_text() and roots:
-                        self._clear_placeholder()
-                        self.url_text.insert("1.0", "\n".join(r.url for r in roots))
-                        self._update_url_badge()
-                        self._schedule_access_check(delay_ms=250)
                     self._append_log("INFO", f"Loaded previous session from: {dest}")
             except Exception as exc:
                 self._append_log("WARN", f"Could not read saved session: {exc}")
@@ -2785,6 +2856,8 @@ class GdriveDownloaderApp:
         self._update_url_badge()
         self._refresh_smart_detection()
         self._update_buttons()
+        # Clear must also clear the persisted last-used URL.
+        self._persist_settings()
 
     def _on_browse_dest(self) -> None:
         current = self.dest_var.get().strip()
@@ -3354,6 +3427,7 @@ class GdriveDownloaderApp:
                 urls_snap=p.get("urls_snap", []),
                 results=p.get("results", []),
                 force=bool(p.get("force", False)),
+                complete=bool(p.get("complete", True)),
             )
         elif etype == "shortcut_check_done":
             self._on_fast_shortcut_check_done(

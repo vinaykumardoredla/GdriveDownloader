@@ -239,6 +239,8 @@ class RootRecord:
 @dataclass
 class AppSettings:
     last_dest_dir: str = ""
+    # The current URL box contents, not the historical URLs in download state.
+    last_url_text: str = ""
     conflict_policy: str = ConflictPolicy.SMART_RESUME.value
     delay_between_files: float = 0.5
     max_retries: int = 5
@@ -304,6 +306,7 @@ class AppSettings:
             if getattr(self, attr) not in opts:
                 setattr(self, attr, opts[0])
         self.last_app_dir = (self.last_app_dir or "").strip()
+        self.last_url_text = (self.last_url_text or "").strip()
         if not isinstance(self.recent_tasks, dict):
             self.recent_tasks = {}
         else:
