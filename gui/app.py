@@ -146,6 +146,69 @@ def _load_window_icon(root: tk.Tk) -> Optional[tk.PhotoImage]:
     return None
 
 
+class ShortcutPromptDialog(tk.Toplevel):
+    """Ask once per application run whether to create missing launch shortcuts."""
+
+    def __init__(self, parent: tk.Misc, palette: ThemePalette, on_done) -> None:
+        super().__init__(parent)
+        self.title("Add App Shortcuts?")
+        self.configure(bg=palette.bg_app)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self._on_done = on_done
+
+        menu_name = "Start Menu (App List)" if sys.platform == "win32" else "Application Menu / App List"
+        self.var_desktop = tk.BooleanVar(value=True)
+        self.var_menu = tk.BooleanVar(value=True)
+        self.var_local = tk.BooleanVar(value=True)
+
+        outer = ttk.Frame(self, style="App.TFrame", padding=16)
+        outer.pack(fill="both", expand=True)
+        border = tk.Frame(outer, bg=palette.border)
+        border.pack(fill="both", expand=True, pady=(0, 12))
+        card = ttk.Frame(border, style="Card.TFrame", padding=16)
+        card.pack(fill="both", expand=True, padx=1, pady=1)
+
+        ttk.Label(card, text="No shortcut found yet", font=("Segoe UI", 12, "bold"),
+                  foreground=palette.fg_primary).pack(anchor="w")
+        ttk.Label(
+            card,
+            text="Create shortcuts with the app icon for easy launching.\n"
+                 "If you move this folder later, they update automatically.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(3, 10))
+        ttk.Checkbutton(card, text="Desktop shortcut", variable=self.var_desktop).pack(anchor="w", pady=2)
+        ttk.Checkbutton(card, text=menu_name, variable=self.var_menu).pack(anchor="w", pady=2)
+        ttk.Checkbutton(card, text="Icon shortcut inside this project folder", variable=self.var_local).pack(
+            anchor="w", pady=2
+        )
+
+        btns = ttk.Frame(outer, style="App.TFrame")
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Not Now", style="Secondary.TButton", command=self._skip).pack(
+            side="right", padx=(8, 0)
+        )
+        ttk.Button(btns, text="Add Shortcuts", style="Accent.TButton", command=self._accept).pack(side="right")
+
+        self.bind("<Escape>", lambda _e: self._skip())
+        self.protocol("WM_DELETE_WINDOW", self._skip)
+        self.update_idletasks()
+        apply_windows_titlebar_theme(self, palette.is_dark)
+        px = parent.winfo_rootx() + max(0, (parent.winfo_width() - self.winfo_width()) // 2)
+        py = parent.winfo_rooty() + max(0, (parent.winfo_height() - self.winfo_height()) // 2)
+        self.geometry(f"+{max(20, px)}+{max(20, py)}")
+
+    def _skip(self) -> None:
+        self.destroy()
+        self._on_done(False, False, False)
+
+    def _accept(self) -> None:
+        values = (bool(self.var_desktop.get()), bool(self.var_menu.get()), bool(self.var_local.get()))
+        self.destroy()
+        self._on_done(*values)
+
+
 def _diff_colors(palette: ThemePalette) -> dict[str, str]:
     """IDE-style high-contrast green/amber/red colors for + / ~ / - diff lines."""
     if palette.is_dark:
@@ -1075,6 +1138,8 @@ class GdriveDownloaderApp:
         self._update_unread = False
         self._last_sc_fingerprint = None
         self._last_sc_check_mono = 0.0
+        # Session-only guard prevents duplicate prompts while the app is running.
+        self._sc_prompt_shown = False
         self._sc_monitor_busy = False
         self._closing = False
         # Background public-access checker state (prevents private-link surprises).
@@ -2548,6 +2613,8 @@ class GdriveDownloaderApp:
         def _worker() -> None:
             repaired: list[str] = []
             new_fp = fp
+            # Desktop and application-menu entries are the system shortcuts.
+            has_system = bool(fp[1][0] or fp[2][0])
             try:
                 has_existing = any(fp[index][0] for index in (1, 2, 3))
                 if has_existing and auto_upd:
@@ -2559,14 +2626,26 @@ class GdriveDownloaderApp:
                 self.event_queue.put(
                     EngineEvent(
                         type="shortcut_check_done",
-                        payload={"repaired": repaired, "cur_dir": cur_dir, "new_fp": new_fp},
+                        payload={
+                            "has_any": has_system,
+                            "repaired": repaired,
+                            "cur_dir": cur_dir,
+                            "new_fp": new_fp,
+                            "initial": initial,
+                        },
                     )
                 )
 
         threading.Thread(target=_worker, daemon=True, name="ShortcutMonitor").start()
 
     def _on_fast_shortcut_check_done(
-        self, *, repaired: list[str], cur_dir: str, new_fp=None
+        self,
+        *,
+        has_any: bool,
+        repaired: list[str],
+        cur_dir: str,
+        new_fp=None,
+        initial: bool = False
     ) -> None:
         self._sc_monitor_busy = False
         self._last_sc_fingerprint = new_fp
@@ -2582,6 +2661,51 @@ class GdriveDownloaderApp:
             joined = " & ".join(repaired)
             self._append_log("INFO", f"Updated {joined} shortcut(s) to moved folder: {cur_dir}")
             self.toast.show(f"✓ Updated {joined} shortcut(s) to new folder")
+
+        elif initial and not has_any and not self._sc_prompt_shown and not self.engine.is_running:
+            self._sc_prompt_shown = True
+            ShortcutPromptDialog(self.root, self.palette, self._on_shortcut_prompt_choice)
+
+    def _on_shortcut_prompt_choice(self, add_desktop: bool, add_menu: bool, add_local: bool) -> None:
+        """Create only the shortcuts selected in the startup prompt."""
+        if not (add_desktop or add_menu or add_local):
+            return
+
+        def _create() -> None:
+            created: list[str] = []
+            errors: list[str] = []
+            for selected, label, creator in (
+                (add_desktop, "Desktop", create_desktop_shortcut),
+                (add_menu, "Start Menu" if sys.platform == "win32" else "App List", create_start_menu_shortcut),
+                (add_local, "Folder", create_local_shortcut),
+            ):
+                if not selected:
+                    continue
+                try:
+                    creator()
+                    created.append(label)
+                except Exception as exc:
+                    errors.append(f"{label}: {exc}")
+            if not self._closing:
+                self.event_queue.put(
+                    EngineEvent(type="shortcuts_created", payload={"created": created, "errors": errors})
+                )
+
+        threading.Thread(target=_create, daemon=True, name="ShortcutCreator").start()
+
+    def _on_shortcuts_created(self, created: list[str], errors: list[str]) -> None:
+        if self._closing or not self.root.winfo_exists():
+            return
+        try:
+            self._last_sc_fingerprint = get_shortcut_fingerprint()
+        except Exception:
+            pass
+        if created:
+            joined = ", ".join(created)
+            self._append_log("OK", f"Created app shortcut(s) with icon: {joined}")
+            self.toast.show(f"✓ Shortcut(s) added: {joined}")
+        if errors:
+            messagebox.showwarning("Shortcut Warning", "\n".join(errors), parent=self.root)
 
     def _on_paste_urls(self) -> None:
         try:
@@ -3233,10 +3357,14 @@ class GdriveDownloaderApp:
             )
         elif etype == "shortcut_check_done":
             self._on_fast_shortcut_check_done(
+                has_any=bool(p.get("has_any", False)),
                 repaired=p.get("repaired", []),
                 cur_dir=str(p.get("cur_dir", "")),
                 new_fp=p.get("new_fp"),
+                initial=bool(p.get("initial", False)),
             )
+        elif etype == "shortcuts_created":
+            self._on_shortcuts_created(p.get("created", []), p.get("errors", []))
         elif etype == "background_update_found":
             self._on_background_update_found(p.get("info"))
         elif etype == "manual_update_result":
