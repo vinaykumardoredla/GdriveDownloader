@@ -51,32 +51,11 @@ if ! "$PY" -c 'import tkinter' >/dev/null 2>&1; then
     }
 fi
 
-if ! "$PY" -m pip --version >/dev/null 2>&1; then
-    "$PY" -m ensurepip --upgrade >/dev/null 2>&1 || true
-fi
-
-if [[ ! -x "$DIR/.venv/bin/python" ]]; then
-    echo "[INFO] Creating the local Python environment..."
-    "$PY" -m venv --system-site-packages "$DIR/.venv" || {
-        echo "[ERROR] Could not create .venv. Check the Python installation and retry."
-        exit 1
-    }
-fi
-
-RUN_PY="$DIR/.venv/bin/python"
-if ! "$RUN_PY" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
-    echo "[ERROR] The existing .venv uses an unsupported Python version. Remove .venv and retry."
+echo "[INFO] Preparing a validated project runtime and dependencies..."
+RUN_PY="$("$PY" "$DIR/tools/bootstrap_runtime.py" --print-python)"
+if [[ -z "$RUN_PY" || ! -x "$RUN_PY" ]]; then
+    echo "[ERROR] Could not prepare a working Python environment."
     exit 1
-fi
-
-echo "[INFO] Checking and updating application dependencies..."
-"$RUN_PY" -m pip install --upgrade pip >/dev/null 2>&1 || true
-if ! "$RUN_PY" -m pip install --upgrade -r "$DIR/requirements.txt"; then
-    echo "[WARN] Dependency update failed. Trying the already-installed packages..."
-    "$RUN_PY" -c 'import requests, bs4, tkinter' >/dev/null 2>&1 || {
-        echo "[ERROR] Required dependencies are unavailable. Check your internet connection and retry."
-        exit 1
-    }
 fi
 
 nohup "$RUN_PY" "$DIR/main.py" >/dev/null 2>&1 &

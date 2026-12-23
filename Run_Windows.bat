@@ -31,45 +31,21 @@ if errorlevel 1 (
     goto :fail
 )
 
-if not exist "%CD%\.venv\Scripts\python.exe" (
-    echo [INFO] Creating the local Python environment...
-    %PY% -m venv --system-site-packages "%CD%\.venv"
-    if errorlevel 1 (
-        echo [ERROR] Could not create .venv.
-        goto :fail
-    )
+echo [INFO] Preparing a validated project runtime and dependencies...
+set "RUNPY="
+for /f "usebackq delims=" %%P in (`%PY% "%CD%\tools\bootstrap_runtime.py" --print-python`) do if not defined RUNPY set "RUNPY=%%P"
+if not defined RUNPY (
+    echo [ERROR] Could not prepare a working Python environment.
+    goto :fail
 )
-
-set "RUNPY=%CD%\.venv\Scripts\python.exe"
 if not exist "%RUNPY%" (
-    echo [ERROR] Local Python environment is incomplete.
+    echo [ERROR] The selected Python runtime is missing.
     goto :fail
 )
 
-"%RUNPY%" -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
-if errorlevel 1 (
-    echo [INFO] Rebuilding the local environment with the supported Python version...
-    %PY% -m venv --clear --system-site-packages "%CD%\.venv"
-    if errorlevel 1 (
-        echo [ERROR] Could not repair the local Python environment.
-        goto :fail
-    )
-)
-
-"%RUNPY%" -m pip install --upgrade pip >nul 2>&1
-echo [INFO] Checking and updating application dependencies...
-"%RUNPY%" -m pip install --upgrade -r "%CD%\requirements.txt"
-if errorlevel 1 (
-    echo [WARN] Dependency update failed. Trying the already-installed packages...
-    "%RUNPY%" -c "import requests, bs4, tkinter" >nul 2>&1
-    if errorlevel 1 (
-        echo [ERROR] Required dependencies are unavailable.
-        goto :fail
-    )
-)
-
-if exist "%CD%\.venv\Scripts\pythonw.exe" (
-    start "" "%CD%\.venv\Scripts\pythonw.exe" "%CD%\main.py"
+set "RUNPYW=%RUNPY:python.exe=pythonw.exe%"
+if exist "%RUNPYW%" (
+    start "" "%RUNPYW%" "%CD%\main.py"
 ) else (
     start "" "%RUNPY%" "%CD%\main.py"
 )

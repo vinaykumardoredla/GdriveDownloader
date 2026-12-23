@@ -86,7 +86,7 @@ python -m unittest discover -s tests -v
 - `gdrive_dl/` — Core engine (`app_info.py`, `models.py`, `url_parser.py`, `path_utils.py`, `state_store.py`, `integrity.py`, `drive_client.py`, `downloader.py`, `engine.py`, `shortcuts.py`, `updater.py`)
 - `gui/` — Dynamic monochrome Black & White Tkinter/ttk UI (`app.py`, `theme.py`, `widgets.py`)
 - `assets/` — App icons (`.ico`, `.png`, `.icns`) and UI screenshots (`screenshots/`)
-- `tools/` — Icon generator (`generate_icon.py`) and build script (`build_release.py`)
+- `tools/` — Runtime bootstrap (`bootstrap_runtime.py`), icon generator (`generate_icon.py`), and build script (`build_release.py`)
 - `tests/` — Unit and end-to-end integration tests (local mock HTTP & GitHub repo/Releases servers)
 
 ## Support
