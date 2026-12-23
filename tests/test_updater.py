@@ -258,14 +258,21 @@ class TestUpdater(unittest.TestCase):
 
     def test_mock_github_release_check_download_and_sha_check(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # Build a fake portable zip for the current platform (Windows/Linux/macOS test host)
+            # Build a fake portable asset for every runner platform.  The same
+            # bytes are sufficient here; the asset names exercise the real
+            # Windows, Linux, and macOS selection branches.
             zip_path = Path(tmp) / "GdriveDownloader-v2.0.0-Windows-x64-Portable.zip"
+            portable_names = (
+                zip_path.name,
+                "GdriveDownloader-v2.0.0-macOS-arm64-Portable.zip",
+                "GdriveDownloader-v2.0.0-macOS-x64-Portable.zip",
+            )
             with zipfile.ZipFile(zip_path, "w") as zf:
                 zf.writestr("GdriveDownloader/GdriveDownloader.exe", b"new-binary-v2")
                 zf.writestr("GdriveDownloader/_internal/mod.py", b"v2-mod")
             zip_bytes = zip_path.read_bytes()
             good_sha = hashlib.sha256(zip_bytes).hexdigest()
-            sums_bytes = f"{good_sha}  {zip_path.name}\n".encode("utf-8")
+            sums_bytes = "".join(f"{good_sha}  {name}\n" for name in portable_names).encode("utf-8")
 
             # Also linux tar.gz in case tests run on Linux CI
             tar_path = Path(tmp) / "GdriveDownloader-v2.0.0-Linux-x64-Portable.tar.gz"
@@ -293,10 +300,12 @@ class TestUpdater(unittest.TestCase):
                                 "body": "Added portable multi-platform updates!",
                                 "assets": [
                                     {
-                                        "name": zip_path.name,
+                                        "name": name,
                                         "size": len(zip_bytes),
-                                        "browser_download_url": f"{state['base']}/{zip_path.name}",
-                                    },
+                                        "browser_download_url": f"{state['base']}/{name}",
+                                    }
+                                    for name in portable_names
+                                ] + [
                                     {
                                         "name": tar_path.name,
                                         "size": len(tar_bytes),
@@ -315,7 +324,7 @@ class TestUpdater(unittest.TestCase):
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
-                    elif self.path == f"/{zip_path.name}":
+                    elif self.path in {f"/{name}" for name in portable_names}:
                         self.send_response(200)
                         self.send_header("Content-Length", str(len(zip_bytes)))
                         self.end_headers()

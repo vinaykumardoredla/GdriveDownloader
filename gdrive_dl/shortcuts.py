@@ -5,6 +5,7 @@ Supports Windows (.lnk via in-process COM), Linux (.desktop), and macOS (real .a
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -163,24 +164,80 @@ def _run_with_windows_shell(fn):
 
 
 def _read_windows_shortcut(lnk_path: Path, shell=None) -> Optional[dict[str, str]]:
-    """Read an existing Windows .lnk shortcut's target fields in-process via COM."""
+    """Read an existing Windows .lnk shortcut's target fields.
+
+    pywin32 is optional for the source distribution.  Use COM in-process when it
+    is available, but keep a PowerShell COM fallback so shortcut detection and
+    move-repair also work on a clean Python installation (including CI).
+    """
     if sys.platform != "win32" or not lnk_path.is_file():
         return None
-    try:
-        def _do(sh):
-            sc = sh.CreateShortcut(str(lnk_path))
-            try:
-                return {
-                    "target": str(sc.TargetPath or ""),
-                    "arguments": str(sc.Arguments or ""),
-                    "working_dir": str(sc.WorkingDirectory or ""),
-                    "icon": str(sc.IconLocation or ""),
-                }
-            finally:
-                del sc
 
+    def _do(sh):
+        sc = sh.CreateShortcut(str(lnk_path))
+        try:
+            return {
+                "target": str(sc.TargetPath or ""),
+                "arguments": str(sc.Arguments or ""),
+                "working_dir": str(sc.WorkingDirectory or ""),
+                "icon": str(sc.IconLocation or ""),
+            }
+        finally:
+            del sc
+
+    try:
         return _do(shell) if shell is not None else _run_with_windows_shell(_do)
     except Exception:
+        pass
+
+    # Do not make pywin32 a hard dependency just to inspect a .lnk.  Windows
+    # ships WScript.Shell with PowerShell, and JSON avoids delimiter/path parsing
+    # bugs for spaces, apostrophes, and non-ASCII paths.
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if not powershell:
+        return None
+    script = (
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut("
+        + _ps_quote(str(lnk_path))
+        + "); "
+        "[pscustomobject]@{target=[string]$s.TargetPath; "
+        "arguments=[string]$s.Arguments; "
+        "working_dir=[string]$s.WorkingDirectory; "
+        "icon=[string]$s.IconLocation} | ConvertTo-Json -Compress"
+    )
+    try:
+        result = subprocess.run(
+            [
+                powershell,
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ],
+            text=True,
+            timeout=10,
+            check=False,
+            **{
+                **_hidden_subprocess_kwargs(),
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+            },
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        value = json.loads(result.stdout)
+        if not isinstance(value, dict):
+            return None
+        return {
+            key: str(value.get(key) or "")
+            for key in ("target", "arguments", "working_dir", "icon")
+        }
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         return None
 
 
