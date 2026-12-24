@@ -34,8 +34,11 @@ from .app_info import (
     normalize_repo_slug,
 )
 
-PROTECTED_TOP_DIRS = {"data", "downloads", ".git", ".venv", "venv", "__pycache__", "build", "dist"}
-PROTECTED_FILES = {PORTABLE_FLAG_NAME, "user_config.json"}
+PROTECTED_TOP_DIRS = {
+    "data", "downloads", ".git", ".venv", "venv", ".env", ".runtime", "runtime", "python",
+    "__pycache__", "build", "dist",
+}
+PROTECTED_FILES = {PORTABLE_FLAG_NAME, "user_config.json", "python.exe"}
 PROTECTED_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".gdrive_part", ".lnk", ".desktop", ".pyc", ".pyo")
 
 _VER_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?")
@@ -1137,8 +1140,8 @@ $commitSha = {_ps_quote(commit_sha)}
 $relaunchExe = {_ps_quote(relaunch_exe)}
 $relaunchArgs = {_ps_quote(relaunch_args)}
 
-$protectedDirs = @('data', 'downloads', '.git', '.venv', 'venv', '__pycache__', 'build', 'dist')
-$protectedFiles = @('{PORTABLE_FLAG_NAME}', 'user_config.json')
+$protectedDirs = @('data', 'downloads', '.git', '.venv', 'venv', '.env', '.runtime', 'runtime', 'python', '__pycache__', 'build', 'dist')
+$protectedFiles = @('{PORTABLE_FLAG_NAME}', 'user_config.json', 'python.exe')
 $protectedSuffixes = @('.sqlite', '.sqlite-wal', '.sqlite-shm', '.gdrive_part', '.lnk', '.desktop', '.pyc', '.pyo')
 
 function Normalize-RelPath([string]$rel) {{

@@ -6,6 +6,12 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+/.env/
+/.runtime/
+/runtime/
+/python/
+/python.exe
+/.venv.backup-*/
 
 # PyInstaller & release outputs
 build/

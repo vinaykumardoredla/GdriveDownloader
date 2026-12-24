@@ -66,6 +66,11 @@ class TestUpdater(unittest.TestCase):
     def test_protected_paths_and_sha_sums(self):
         self.assertTrue(is_protected_rel_path("data/settings.json"))
         self.assertTrue(is_protected_rel_path("downloads/video.mp4"))
+        self.assertTrue(is_protected_rel_path("runtime/python.exe"))
+        self.assertTrue(is_protected_rel_path(".runtime/bin/python3"))
+        self.assertTrue(is_protected_rel_path(".env/Scripts/python.exe"))
+        self.assertTrue(is_protected_rel_path("python/python.exe"))
+        self.assertTrue(is_protected_rel_path("python.exe"))
         self.assertTrue(is_protected_rel_path("portable.flag"))
         self.assertTrue(is_protected_rel_path(".gdrive_dl_state.sqlite"))
         self.assertTrue(is_protected_rel_path("../outside.txt"))
@@ -91,6 +96,8 @@ class TestUpdater(unittest.TestCase):
             (target / "_internal" / "old_mod").mkdir(parents=True)
             (target / "data").mkdir(parents=True)
             (target / "downloads").mkdir(parents=True)
+            (target / "runtime").mkdir(parents=True)
+            (target / "runtime" / "python-user-data.marker").write_text("keep runtime", encoding="utf-8")
 
             # Old v1.0.0 shipped files
             (target / "app.exe").write_text("exe-v1", encoding="utf-8")
@@ -112,6 +119,8 @@ class TestUpdater(unittest.TestCase):
             # Even if archive accidentally had data/settings.json, protected rule must skip overwriting it.
             (staged / "data").mkdir(parents=True)
             (staged / "data" / "settings.json").write_text('{"bad":true}', encoding="utf-8")
+            (staged / "runtime").mkdir(parents=True)
+            (staged / "runtime" / "replace-me.py").write_text("should not replace local runtime", encoding="utf-8")
 
             result = sync_folder_update(staged, target, new_version="1.1.0")
             self.assertEqual(result["added"], ["_internal/new_feature.dll"])
@@ -125,6 +134,8 @@ class TestUpdater(unittest.TestCase):
             self.assertFalse((target / "_internal" / "old_mod").exists())  # empty obsolete dir removed!
             self.assertEqual((target / "data" / "settings.json").read_text(encoding="utf-8"), '{"k":"v"}')
             self.assertEqual((target / "downloads" / "movie.mp4").read_bytes(), b"movie-bytes")
+            self.assertEqual((target / "runtime" / "python-user-data.marker").read_text(encoding="utf-8"), "keep runtime")
+            self.assertFalse((target / "runtime" / "replace-me.py").exists())
             self.assertEqual((target / "my_notes.txt").read_text(encoding="utf-8"), "do not delete me")
 
             manifest = json.loads((target / MANIFEST_FILENAME).read_text(encoding="utf-8"))

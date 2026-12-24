@@ -2,10 +2,14 @@
 
 ## Local Development
 
+Source checkouts require Python 3.10+ with Tkinter. The platform launchers can install/validate the OS runtime where supported, then use `tools/bootstrap_runtime.py` to prepare an isolated `.venv`. A `.venv` isolates Python packages; it does not bundle Python or OS Tk libraries.
+
 ```bash
 python -m pip install -r requirements.txt
 python main.py
 ```
+
+For users who should not install Python, publish/download the platform-specific **Portable** release built by PyInstaller. Those archives bundle the app runtime and dependencies in one extracted folder.
 
 ## Running Automated Tests
 

@@ -40,4 +40,5 @@ jobs:
         run: >-
           python -W error::SyntaxWarning -m py_compile
           gdrive_dl/engine.py gdrive_dl/state_store.py gdrive_dl/updater.py
-          gui/app.py tests/test_downloader_engine.py tests/test_updater.py
+          gdrive_dl/shortcuts.py tools/bootstrap_runtime.py gui/app.py
+          tests/test_bootstrap_runtime.py tests/test_downloader_engine.py tests/test_updater.py

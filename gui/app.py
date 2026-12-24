@@ -403,7 +403,7 @@ class UpdateDialog(tk.Toplevel):
             self._btn_view.configure(text="View Commit" if info.commit_sha else "View Repository")
             self.status_var.set(
                 "Verifies GitHub blob SHA-1 for every file. "
-                "data/, downloads/, .venv/, and shortcuts stay untouched."
+                "data/, downloads/, Python runtimes, .venv/, and shortcuts stay untouched."
             )
         else:
             self._headline_var.set("Update available" if info.has_update else "Up to date")
@@ -499,7 +499,7 @@ class UpdateDialog(tk.Toplevel):
                 f"  ~ {len(self.info.changed_files)} file(s) will be overwritten",
                 f"  - {len(self.info.removed_files)} obsolete file(s) will be removed",
                 "",
-                "Your data/, downloads/, .venv/, shortcuts, and personal files will NOT be touched.",
+                "Your data/, downloads/, Python runtimes, .venv/, shortcuts, and personal files will NOT be touched.",
                 "",
                 "Download, apply changes, and restart now?",
             ]
@@ -810,7 +810,7 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(
             repo_box,
             text="Compares files & folders directly with GitHub and shows + / ~ / - changes before confirming.\n"
-                 "Keeps data/, downloads/, .venv/, .git/, shortcuts, and personal files untouched.",
+                 "Keeps data/, downloads/, Python runtimes, .venv/, .git/, shortcuts, and personal files untouched.",
             style="Muted.TLabel",
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
