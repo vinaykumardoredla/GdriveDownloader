@@ -581,7 +581,7 @@ class UpdateDialog(tk.Toplevel):
 
 
 class SettingsDialog(tk.Toplevel):
-    """Focused 3-tab Settings dialog: General | Shortcuts | Updates."""
+    """Focused Settings dialog: General | Shortcuts | Updates | About."""
 
     def __init__(
         self,
@@ -814,13 +814,43 @@ class SettingsDialog(tk.Toplevel):
             style="Muted.TLabel",
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
+        # --- Tab 4: About (simple creator card + external links) ---
+        about_tab = ttk.Frame(tabs, style="Card.TFrame", padding=16)
+        tabs.add(about_tab, text="  About  ")
+        about_card = ttk.LabelFrame(about_tab, text="GdriveDownloader", padding=16)
+        about_card.pack(fill="x", anchor="n")
+        ttk.Label(
+            about_card,
+            text="Developed by Vinay Kumar Doredla",
+            style="CardTitle.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            about_card,
+            text="Find the project, videos, and creator support links below.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(4, 12))
+
+        about_links = ttk.Frame(about_card, style="Card.TFrame")
+        about_links.pack(anchor="w")
+        for label, url in (
+            ("GitHub", "https://github.com/vinaykumardoredla/GdriveDownloader"),
+            ("YouTube", "https://www.youtube.com/@vinaykumardoredla"),
+            ("Razorpay", "https://razorpay.me/@vinaykumardoredla"),
+        ):
+            ttk.Button(
+                about_links,
+                text=label,
+                style="Secondary.TButton",
+                command=lambda target=url: webbrowser.open(target),
+            ).pack(side="left", padx=(0, 8))
+
         btns = ttk.Frame(outer, style="App.TFrame")
         btns.pack(fill="x")
         ttk.Button(btns, text="Cancel", style="Secondary.TButton", command=self.destroy).pack(side="right", padx=(8, 0))
         ttk.Button(btns, text="Save", style="Accent.TButton", command=self._on_save).pack(side="right")
 
         tabs.bind("<<NotebookTabChanged>>", self._on_tab_changed)
-        if 0 <= self._initial_tab < 3:
+        if 0 <= self._initial_tab < len(tabs.tabs()):
             tabs.select(self._initial_tab)
         if self._initial_tab == 2:
             self._mark_update_seen()

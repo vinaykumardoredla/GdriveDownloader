@@ -2,29 +2,29 @@
 
 A clean, open-source Python desktop app for **Windows, macOS, and Linux** that downloads **publicly shared Google Drive folders and files** one by one — no bulk zip splitting, smart crash-safe pause/resume, SHA-256 verification, monochrome Black & White dynamic UI (`Auto` / `Light` / `Dark`), portable-ready config, and built-in GitHub repo-sync updates.
 
-## Screenshots
+## Requirements
 
-### Active Download (Light Theme)
-![Google Drive Bulk Downloader — Light theme active download](assets/screenshots/main_light.png)
+For a source checkout, you need:
 
-### Preview Ready & Item Count (Dark Theme)
-![Google Drive Bulk Downloader — Dark theme preview ready with file count](assets/screenshots/main_dark.png)
+- **Python 3.10 or newer** (CPython)
+- **Tkinter** — included with the official Windows/macOS Python installers; commonly installed as `python3-tk` on Debian/Ubuntu, `python3-tkinter` on Fedora, or `tk` on Arch
+- **Project packages** from `requirements.txt`: `requests>=2.31.0` and `beautifulsoup4>=4.12.0`
+- Internet access for first-run setup if the required runtime or packages are not already available
+
+**Automatic environment setup:** Run `Run_Windows.bat`, `Run_Linux.sh`, or `Run_macOS.command`; each checks for Python/Tk, installs missing OS-level runtime pieces where supported, and uses the shared bootstrap to verify pip/venv and prepare an isolated `.venv` for the app packages (network access and administrator approval may be needed).
+
+## Latest UI Screenshots
+
+### Active Download — Light Theme
+![Current Google Drive Downloader UI in the light theme during an active download](assets/screenshots/main_light.png)
+
+### Preview Ready — Dark Theme
+![Current Google Drive Downloader UI in the dark theme with a folder preview ready](assets/screenshots/main_dark.png)
 
 ### Private & Missing Link Reminder
-![Private and missing link reminder banner](assets/screenshots/link_warning.png)
+![Current UI reminder for private and missing Google Drive links](assets/screenshots/link_warning.png)
 
 ## Run From Source (Windows, Linux, macOS)
-
-### Source requirements
-
-When running from source, users need:
-
-- **Python 3.10 or newer**
-- **Tkinter** — included with the official Windows/macOS Python installers; commonly installed as `python3-tk` on Debian/Ubuntu, `python3-tkinter` on Fedora, or `tk` on Arch
-- **Python packages** listed in `requirements.txt`:
-  - `requests>=2.31.0`
-  - `beautifulsoup4>=4.12.0`
-- Internet access on the first run so the launcher can create/update the local `.venv` and install packages
 
 The source launchers validate Python, Tkinter, pip/venv support, and the project packages. They reuse a working local runtime when one is present, repair the app-managed `.venv`, and keep third-party packages isolated from other projects. For a manual setup, run:
 
